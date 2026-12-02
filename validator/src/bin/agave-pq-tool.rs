@@ -669,7 +669,8 @@ fn init(spec: InitSpec) -> Result<Value> {
     ensure!(
         (4..=u64::from(agave_pq_crypto::ax::AX_MAX_SLOTS)).contains(&spec.slot_count)
             && spec.slot_count.is_multiple_of(4),
-        "finite epoch needs4..=18000 slots in windows of4"
+        "finite epoch needs4..={} slots in windows of4",
+        agave_pq_crypto::ax::AX_MAX_SLOTS
     );
     ensure!(
         spec.cutoff_slot <= spec.slot_count,
@@ -1153,6 +1154,10 @@ fn init(spec: InitSpec) -> Result<Value> {
         window_size: 4,
         network_delay_ms: spec.network_delay_ms,
         block_time_ms: spec.block_time_ms,
+        entry_streaming: false,
+        entry_block_time_ms: 200,
+        entry_batch_coalesce_ms: 50,
+        production_start_gate_path: None,
         target_block_bytes: spec.target_block_bytes,
         max_transactions: spec.max_transactions,
         execution_threads: spec.execution_threads,
@@ -2391,6 +2396,23 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_epoch_initializer_rejects_above_cap_before_creating_keys() {
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent.path().join("above-cap");
+        let spec: InitSpec = serde_json::from_value(json!({
+            "directory":directory,
+            "hosts":["127.0.0.1","127.0.0.1","127.0.0.1","127.0.0.1"],
+            "pq_port":25000,"rpc_port":21899,
+            "slot_count":u64::from(agave_pq_crypto::ax::AX_MAX_SLOTS) + 4,
+            "wallet_count":3
+        }))
+        .unwrap();
+        let error = init(spec).unwrap_err();
+        assert!(error.to_string().contains("4..=65536 slots in windows of4"));
+        assert!(!directory.exists());
+    }
 
     #[test]
     fn sponsored_falcon_preserves_auth_key_order_when_message_reorders_readonly_signers() {

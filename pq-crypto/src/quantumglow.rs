@@ -198,6 +198,10 @@ pub struct Quantumglow {
     finalized_linear_comparisons: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     finalized_index_queries: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    legacy_parent_ready_scan: bool,
+    #[cfg(test)]
+    parent_ready_certificate_queries: std::sync::atomic::AtomicUsize,
 }
 
 impl Quantumglow {
@@ -285,6 +289,10 @@ impl Quantumglow {
             finalized_linear_comparisons: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             finalized_index_queries: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            legacy_parent_ready_scan: false,
+            #[cfg(test)]
+            parent_ready_certificate_queries: std::sync::atomic::AtomicUsize::new(0),
         };
         machine
             .states
@@ -816,6 +824,72 @@ impl Quantumglow {
         }
     }
     fn parent_ready(&mut self, now: u64, actions: &mut Vec<Action>) -> Result<(), Error> {
+        #[cfg(test)]
+        if self.legacy_parent_ready_scan {
+            return self.parent_ready_legacy_reference(now, actions);
+        }
+        let mut parents = vec![self.active_anchor];
+        for slot in self.pool.active_slots() {
+            parents.extend(
+                self.pool
+                    .certificate_blocks(slot, true)
+                    .into_iter()
+                    .map(|hash| BlockRef { slot, hash }),
+            );
+        }
+        let end = self.config.first_slot + self.config.slot_count;
+        for parent in parents {
+            let relative = parent
+                .slot
+                .saturating_add(1)
+                .saturating_sub(self.config.first_slot);
+            let mut start = self.config.first_slot
+                + relative.div_ceil(self.config.window_size) * self.config.window_size;
+            // The pool is unchanged during this parent walk. Successful
+            // prefixes remain strong, so check each newly extended range once.
+            let mut checked_until = self.config.first_slot.max(parent.slot + 1);
+            while start < end {
+                if !(checked_until..start).all(|slot| {
+                    #[cfg(test)]
+                    self.parent_ready_certificate_queries
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.pool
+                        .has_certificate(slot, CertificateKind::Skip, None, true)
+                }) {
+                    break;
+                }
+                checked_until = start;
+                let state = self.states.entry(start).or_default();
+                let new = state.parent_ready.insert(parent.hash);
+                let first = self.started_windows.insert(start);
+                if first {
+                    for slot in start..start + self.config.window_size {
+                        let duration = self.config.network_delay_ms * 4
+                            + (slot - start + 1) * self.config.block_time_ms;
+                        self.deadlines
+                            .entry(slot)
+                            .or_insert(now.checked_add(duration).ok_or(Error::Clock)?);
+                    }
+                }
+                if new || first {
+                    actions.push(Action::ParentReady {
+                        slot: start,
+                        parent: parent.hash,
+                    });
+                }
+                start += self.config.window_size;
+            }
+        }
+        Ok(())
+    }
+    // Independent complete pre-cursor body retained only as a differential
+    // oracle; it uses genuine pool certificates and preserves original order.
+    #[cfg(test)]
+    fn parent_ready_legacy_reference(
+        &mut self,
+        now: u64,
+        actions: &mut Vec<Action>,
+    ) -> Result<(), Error> {
         let mut parents = vec![self.active_anchor];
         for slot in self.pool.active_slots() {
             parents.extend(
@@ -835,6 +909,8 @@ impl Quantumglow {
                 + relative.div_ceil(self.config.window_size) * self.config.window_size;
             while start < end {
                 if !(self.config.first_slot.max(parent.slot + 1)..start).all(|slot| {
+                    self.parent_ready_certificate_queries
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.pool
                         .has_certificate(slot, CertificateKind::Skip, None, true)
                 }) {
@@ -1369,6 +1445,424 @@ mod recovery_update_tests {
             previous_records,
             body: out,
         })
+    }
+
+    fn assert_parent_cursor_state(live: &Quantumglow, old: &Quantumglow) {
+        let states = |machine: &Quantumglow| {
+            machine
+                .states
+                .iter()
+                .map(|(slot, state)| {
+                    (
+                        *slot,
+                        state.parent_ready.clone(),
+                        state.initial,
+                        state.notarized.clone(),
+                        state.its_over,
+                        state.bad_window,
+                        state.pending,
+                        state.safe_notar.clone(),
+                        state.safe_skip,
+                        state.approvals.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(states(live), states(old));
+        assert_eq!(live.deadlines, old.deadlines);
+        assert_eq!(live.started_windows, old.started_windows);
+        assert_eq!(live.authorized, old.authorized);
+        assert_eq!(live.repairs, old.repairs);
+        assert_eq!(live.last_now, old.last_now);
+        assert_eq!(live.active_anchor, old.active_anchor);
+        assert_eq!(live.active_anchor_state, old.active_anchor_state);
+        assert_eq!(live.finalized, old.finalized);
+        assert_eq!(live.finalized_hashes, old.finalized_hashes);
+        assert_eq!(live.first_blocks, old.first_blocks);
+        assert_eq!(live.stored_bytes, old.stored_bytes);
+        let blocks = |machine: &Quantumglow| {
+            machine
+                .blocks
+                .iter()
+                .map(|(hash, block)| {
+                    (
+                        *hash,
+                        block.reference,
+                        block.parent,
+                        block.payload.clone(),
+                        block.execution,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(blocks(live), blocks(old));
+        let evidence = |machine: &Quantumglow| {
+            machine
+                .pool
+                .active_slots()
+                .map(|slot| {
+                    (
+                        slot,
+                        machine
+                            .pool
+                            .retained_evidence(slot)
+                            .iter()
+                            .map(|item| item.encode().unwrap())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(evidence(live), evidence(old));
+        assert_eq!(live.pool.evidence_bytes(), old.pool.evidence_bytes());
+        assert_eq!(live.recovery_record_count(), old.recovery_record_count());
+        assert_eq!(live.journal.bytes, old.journal.bytes);
+        assert_eq!(
+            live.recovery_journal().encode().unwrap(),
+            old.recovery_journal().encode().unwrap()
+        );
+    }
+
+    fn parent_cursor_input(
+        live: &mut Quantumglow,
+        old: &mut Quantumglow,
+        input: Input,
+    ) -> Result<Vec<Action>, Error> {
+        let actions = live.accept(input.clone());
+        assert_eq!(actions, old.accept(input));
+        assert_parent_cursor_state(live, old);
+        actions
+    }
+
+    fn parent_cursor_evidence(
+        signer: &crate::consensus::ConsensusKeypair,
+        config: &Config,
+        validator: [u8; 32],
+        slot: u64,
+        kind: MessageKind,
+        block: Option<Commitment>,
+    ) -> SignedEvidence {
+        signer
+            .sign(
+                &config.chain,
+                validator,
+                ConsensusMessage {
+                    epoch: config.epoch,
+                    slot,
+                    kind,
+                    block,
+                },
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn parent_ready_cursor_authenticated_skip_tail_matches_old_actions_and_linear_lookup_work() {
+        use std::sync::atomic::Ordering;
+        let (_leader, signer, config, validators) = repair_backlog_fixture(128, 4);
+        let local = config.leaders[0];
+        let mut live = Quantumglow::new(config.clone(), local, validators.clone()).unwrap();
+        let mut old = Quantumglow::new(config.clone(), local, validators.clone()).unwrap();
+        old.legacy_parent_ready_scan = true;
+        let mut expected = Vec::new();
+        for slot in 1..=124 {
+            for kind in [MessageKind::SkipVote, MessageKind::SkipApproval] {
+                let evidence = parent_cursor_evidence(&signer, &config, local, slot, kind, None);
+                expected.push(
+                    parent_cursor_input(&mut live, &mut old, Input::Evidence(evidence, 0)).unwrap(),
+                );
+            }
+            assert!(
+                live.pool
+                    .has_certificate(slot, CertificateKind::Skip, None, true)
+            );
+        }
+        live.parent_ready_certificate_queries
+            .store(0, Ordering::Relaxed);
+        old.parent_ready_certificate_queries
+            .store(0, Ordering::Relaxed);
+        for now in 1..=3 {
+            expected.push(parent_cursor_input(&mut live, &mut old, Input::Tick(now)).unwrap());
+        }
+        let windows = config.slot_count / config.window_size;
+        let old_per_call = (1..windows)
+            .map(|window| window * config.window_size)
+            .sum::<u64>();
+        assert_eq!(
+            live.parent_ready_certificate_queries
+                .load(Ordering::Relaxed),
+            3 * 124
+        );
+        assert_eq!(
+            old.parent_ready_certificate_queries.load(Ordering::Relaxed) as u64,
+            3 * old_per_call
+        );
+        assert_eq!(live.started_windows.len() as u64, windows);
+        let wire = live.recovery_journal().encode().unwrap();
+        let restored = Quantumglow::restore(
+            config.clone(),
+            local,
+            validators.clone(),
+            RecoveryJournal::decode(&wire).unwrap(),
+        )
+        .unwrap();
+        assert_parent_cursor_state(&live, &restored);
+        let mut replay = Quantumglow::new(config.clone(), local, validators.clone()).unwrap();
+        let mut replay_old = Quantumglow::new(config, local, validators).unwrap();
+        replay_old.legacy_parent_ready_scan = true;
+        let body = live.recovery_update_since(0).unwrap().body;
+        let mut offset = 0usize;
+        for actions in expected {
+            let (used, actual, block) = replay.replay_record(&body[offset..]).unwrap();
+            let (old_used, old_actions, old_block) =
+                replay_old.replay_record(&body[offset..]).unwrap();
+            assert_eq!(
+                (used, actual, block),
+                (old_used, actions.clone(), old_block)
+            );
+            assert_eq!(old_actions, actions);
+            offset = offset.checked_add(used).unwrap();
+            assert_parent_cursor_state(&replay, &replay_old);
+        }
+        assert_eq!(offset, body.len());
+        assert_parent_cursor_state(&live, &replay);
+    }
+
+    #[test]
+    fn parent_ready_cursor_missing_weak_fill_duplicate_and_multiple_authenticated_parents() {
+        let (_leader, signer, config, mut validators) = repair_backlog_fixture(24, 4);
+        let local = config.leaders[0];
+        let other = [0xb7; 32];
+        let second = crate::consensus::ConsensusKeypair::generate_for(
+            config.chain,
+            other,
+            config.epoch,
+            1,
+            24,
+        )
+        .unwrap();
+        validators.push(Validator {
+            id: other,
+            stake: 1,
+            key: second.public_key(),
+        });
+        let mut live = Quantumglow::new(config.clone(), local, validators.clone()).unwrap();
+        let mut old = Quantumglow::new(config.clone(), local, validators.clone()).unwrap();
+        old.legacy_parent_ready_scan = true;
+        for slot in (1..=12).filter(|slot| *slot != 6).chain([15, 16, 19, 20]) {
+            for (key, id) in [(&signer, local), (&second, other)] {
+                for kind in [MessageKind::SkipVote, MessageKind::SkipApproval] {
+                    let evidence = parent_cursor_evidence(key, &config, id, slot, kind, None);
+                    parent_cursor_input(&mut live, &mut old, Input::Evidence(evidence, 0)).unwrap();
+                }
+            }
+        }
+        for kind in [MessageKind::SkipVote, MessageKind::SkipApproval] {
+            let weak = parent_cursor_evidence(&signer, &config, local, 6, kind, None);
+            parent_cursor_input(&mut live, &mut old, Input::Evidence(weak, 0)).unwrap();
+        }
+        assert!(
+            live.pool
+                .has_certificate(6, CertificateKind::Skip, None, false)
+        );
+        assert!(
+            !live
+                .pool
+                .has_certificate(6, CertificateKind::Skip, None, true)
+        );
+        assert!(
+            !live
+                .ready_parents(9)
+                .contains(&config.finalized_anchor.hash)
+        );
+        for slot in [14u64, 18] {
+            let hash = repair_backlog_state(slot);
+            for (key, id) in [(&signer, local), (&second, other)] {
+                for kind in [MessageKind::NotarVote, MessageKind::NotarApproval] {
+                    let evidence = parent_cursor_evidence(key, &config, id, slot, kind, Some(hash));
+                    parent_cursor_input(&mut live, &mut old, Input::Evidence(evidence, 0)).unwrap();
+                }
+            }
+            assert!(
+                live.pool
+                    .has_certificate(slot, CertificateKind::Notar, Some(hash), true)
+            );
+            assert!(
+                live.ready_parents(if slot == 14 { 17 } else { 21 })
+                    .contains(&hash)
+            );
+        }
+        let fill_vote =
+            parent_cursor_evidence(&second, &config, other, 6, MessageKind::SkipVote, None);
+        parent_cursor_input(&mut live, &mut old, Input::Evidence(fill_vote, 0)).unwrap();
+        let fill =
+            parent_cursor_evidence(&second, &config, other, 6, MessageKind::SkipApproval, None);
+        let actions =
+            parent_cursor_input(&mut live, &mut old, Input::Evidence(fill.clone(), 0)).unwrap();
+        for slot in [9, 13] {
+            assert!(actions.contains(&Action::ParentReady {
+                slot,
+                parent: config.finalized_anchor.hash
+            }));
+        }
+        assert!(
+            parent_cursor_input(&mut live, &mut old, Input::Evidence(fill.clone(), 0))
+                .unwrap()
+                .is_empty()
+        );
+        let mut invalid = fill;
+        invalid.message.slot = 25;
+        assert_eq!(
+            parent_cursor_input(&mut live, &mut old, Input::Evidence(invalid, 0)),
+            Err(Error::Consensus(ConsensusError::Context))
+        );
+        let restored = Quantumglow::restore(
+            config.clone(),
+            local,
+            validators.clone(),
+            live.recovery_journal(),
+        )
+        .unwrap();
+        assert_parent_cursor_state(&live, &restored);
+        let mut clock_live = Quantumglow::new(config.clone(), local, validators.clone()).unwrap();
+        let mut clock_old = Quantumglow::new(config.clone(), local, validators.clone()).unwrap();
+        clock_old.legacy_parent_ready_scan = true;
+        assert_eq!(
+            parent_cursor_input(&mut clock_live, &mut clock_old, Input::Tick(u64::MAX)),
+            Err(Error::Clock)
+        );
+        let mut bounded = Quantumglow::new(config.clone(), local, validators.clone()).unwrap();
+        let mut bounded_old = Quantumglow::new(config, local, validators).unwrap();
+        bounded_old.legacy_parent_ready_scan = true;
+        bounded.journal.bytes = MAX_JOURNAL_BYTES;
+        bounded_old.journal.bytes = MAX_JOURNAL_BYTES;
+        assert_eq!(
+            parent_cursor_input(&mut bounded, &mut bounded_old, Input::Tick(1)),
+            Err(Error::JournalBounds)
+        );
+    }
+
+    #[test]
+    fn parent_ready_cursor_real_blocks_compaction_and_record_recovery_match_old_order() {
+        let (leader, signer, config, validators) = repair_backlog_fixture(32, 1);
+        let local = config.leaders[0];
+        let mut live = Quantumglow::new(config.clone(), local, validators.clone()).unwrap();
+        let mut old = Quantumglow::new(config.clone(), local, validators.clone()).unwrap();
+        old.legacy_parent_ready_scan = true;
+        let mut expected = Vec::new();
+        let mut compact_at = BTreeMap::new();
+        let mut parent = config.finalized_anchor;
+        for slot in 1..=12 {
+            let payload = parent.slot.to_le_bytes();
+            let batch = SignedBatch::build(
+                &config.chain,
+                &leader,
+                BatchContext {
+                    leader_epoch: config.epoch,
+                    slot,
+                    candidate: repair_backlog_state(slot),
+                    parent: parent.hash,
+                    batch_index: 0,
+                    previous: [0; 48],
+                },
+                &payload,
+                1,
+                1,
+            )
+            .unwrap();
+            let marker = FinalMarker::build(
+                &config.chain,
+                &leader,
+                std::slice::from_ref(&batch),
+                &payload,
+            )
+            .unwrap();
+            parent = BlockRef {
+                slot,
+                hash: marker.block_commitment,
+            };
+            for kind in [MessageKind::NotarVote, MessageKind::NotarApproval] {
+                let evidence =
+                    parent_cursor_evidence(&signer, &config, local, slot, kind, Some(parent.hash));
+                expected.push(
+                    parent_cursor_input(&mut live, &mut old, Input::Evidence(evidence, 0)).unwrap(),
+                );
+            }
+            assert!(live.pool.has_certificate(
+                slot,
+                CertificateKind::Notar,
+                Some(parent.hash),
+                true
+            ));
+            expected.push(
+                parent_cursor_input(
+                    &mut live,
+                    &mut old,
+                    Input::Block(Box::new(marker), batch.shreds, 0),
+                )
+                .unwrap(),
+            );
+            assert_eq!(live.finalized_chain().last(), Some(&parent));
+            if slot.is_multiple_of(6) {
+                let state = repair_backlog_state(slot);
+                assert_eq!(
+                    live.compact_finalized(parent, state),
+                    old.compact_finalized(parent, state)
+                );
+                assert_parent_cursor_state(&live, &old);
+                compact_at.insert(expected.len(), parent);
+            }
+        }
+        assert!(live.active_anchor.slot > 0);
+        for slot in 13..=28 {
+            for kind in [MessageKind::SkipVote, MessageKind::SkipApproval] {
+                let evidence = parent_cursor_evidence(&signer, &config, local, slot, kind, None);
+                expected.push(
+                    parent_cursor_input(&mut live, &mut old, Input::Evidence(evidence, 1)).unwrap(),
+                );
+            }
+            assert!(
+                live.pool
+                    .has_certificate(slot, CertificateKind::Skip, None, true)
+            );
+        }
+        expected.push(parent_cursor_input(&mut live, &mut old, Input::Tick(2)).unwrap());
+        assert_eq!(
+            live.compact_finalized(parent, [0; 48]),
+            Err(Error::InvalidExecution)
+        );
+        assert_eq!(
+            old.compact_finalized(parent, [0; 48]),
+            Err(Error::InvalidExecution)
+        );
+        assert_parent_cursor_state(&live, &old);
+        let body = live.recovery_update_since(0).unwrap().body;
+        let mut replay = Quantumglow::new(config.clone(), local, validators.clone()).unwrap();
+        let mut replay_old = Quantumglow::new(config, local, validators).unwrap();
+        replay_old.legacy_parent_ready_scan = true;
+        let mut offset = 0usize;
+        for (index, actions) in expected.into_iter().enumerate() {
+            if let Some(actual) = compact_at.get(&index) {
+                let state = repair_backlog_state(actual.slot);
+                assert_eq!(
+                    replay.compact_finalized(*actual, state),
+                    replay_old.compact_finalized(*actual, state)
+                );
+                assert_parent_cursor_state(&replay, &replay_old);
+            }
+            let (used, actual, block) = replay.replay_record(&body[offset..]).unwrap();
+            let (old_used, old_actions, old_block) =
+                replay_old.replay_record(&body[offset..]).unwrap();
+            assert_eq!(
+                (used, actual, block),
+                (old_used, actions.clone(), old_block)
+            );
+            assert_eq!(old_actions, actions);
+            offset = offset.checked_add(used).unwrap();
+            assert_parent_cursor_state(&replay, &replay_old);
+        }
+        assert_eq!(offset, body.len());
+        assert_parent_cursor_state(&live, &replay);
     }
 
     #[test]

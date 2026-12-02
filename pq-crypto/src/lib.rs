@@ -14,6 +14,7 @@ pub mod consensus;
 pub mod crypto;
 pub mod migration;
 pub mod network;
+pub mod observability;
 pub mod quantumglow;
 pub mod seed_proof;
 mod transaction;

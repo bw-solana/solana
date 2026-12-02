@@ -23,6 +23,9 @@ use {
     zeroize::Zeroizing,
 };
 
+const MAX_AX_STATE_BYTES: u64 = 200 + crate::ax::AX_MAX_SLOTS as u64 * AX_KEYS_PER_SLOT as u64;
+const MAX_RELEASE_JOURNAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignerError {
     Ax(AxError),
@@ -316,7 +319,7 @@ fn read_records(path: &Path) -> Result<BTreeMap<AxRoot, MonotonicRecord>, Signer
                 .map_err(|_| SignerError::CorruptState)?,
         ) as usize;
         cursor += 4;
-        if burned_count > 234_000
+        if burned_count > crate::ax::AX_MAX_SLOTS as usize * AX_KEYS_PER_SLOT
             || bytes.len().saturating_sub(cursor) / 4 < burned_count
             || sequence != burned_count as u64
         {
@@ -1004,7 +1007,7 @@ impl DurableConsensusSigner {
         if stamp.is_some() && cached.stamp == stamp {
             return Ok(cached);
         }
-        if file.metadata()?.len() > 512 * 1024 * 1024 {
+        if file.metadata()?.len() > MAX_RELEASE_JOURNAL_BYTES {
             return Err(SignerError::CorruptState);
         }
         let mut bytes = Vec::new();
@@ -1098,7 +1101,7 @@ fn persist(path: &Path, state: &DiskState) -> Result<(), SignerError> {
 fn read_state(path: &Path) -> Result<DiskState, SignerError> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
-    if !(200..=300_000).contains(&len) {
+    if !(200..=MAX_AX_STATE_BYTES).contains(&len) {
         return Err(SignerError::CorruptState);
     }
     let mut bytes = Zeroizing::new(Vec::with_capacity(len as usize));
@@ -1149,6 +1152,189 @@ fn read_state(path: &Path) -> Result<DiskState, SignerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extended_epoch_state_file_preserves_legacy_and_maximum_bounds() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state");
+        for slots in [18_000, crate::ax::AX_MAX_SLOTS] {
+            let value = AxEpoch {
+                slots,
+                first_slot: 1,
+                ..epoch()
+            };
+            let count = slots as usize * AX_KEYS_PER_SLOT;
+            let mut burned = vec![0; count];
+            burned[count - 1] = 1;
+            let state = DiskState {
+                epoch: value.clone(),
+                root: [0x41; 48],
+                seed: Zeroizing::new([0x42; 32]),
+                sequence: 1,
+                fence: 3,
+                burned,
+            };
+            persist(&path, &state).unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().len(), 200 + count as u64);
+            let actual = read_state(&path).unwrap();
+            assert_eq!(actual.epoch, value);
+            assert_eq!(actual.root, state.root);
+            assert_eq!(*actual.seed, *state.seed);
+            assert_eq!(actual.sequence, state.sequence);
+            assert_eq!(actual.fence, state.fence);
+            assert_eq!(actual.burned, state.burned);
+        }
+        assert_eq!(MAX_AX_STATE_BYTES, 852_168);
+        let original = fs::read(&path).unwrap();
+        let mut malformed = original.clone();
+        malformed[196..200].copy_from_slice(&1u32.to_le_bytes());
+        fs::write(&path, malformed).unwrap();
+        assert!(matches!(read_state(&path), Err(SignerError::CorruptState)));
+        let mut malformed = original.clone();
+        *malformed.last_mut().unwrap() = 2;
+        fs::write(&path, malformed).unwrap();
+        assert!(matches!(read_state(&path), Err(SignerError::CorruptState)));
+        fs::write(&path, original).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_AX_STATE_BYTES + 1)
+            .unwrap();
+        assert!(matches!(read_state(&path), Err(SignerError::CorruptState)));
+    }
+
+    #[test]
+    fn extended_epoch_last_ordinal_file_burn_survives_reopen_and_rollback() {
+        let directory = tempfile::tempdir().unwrap();
+        let authority = directory.path().join("authority");
+        let path = directory.path().join("state");
+        let value = AxEpoch {
+            slots: crate::ax::AX_MAX_SLOTS,
+            first_slot: 1,
+            ..epoch()
+        };
+        let last = value.first_slot + u64::from(value.slots) - 1;
+        let ordinal = value.ordinal(last, AxRole::SkipApproval, 0).unwrap();
+        assert_eq!(ordinal, 851_967);
+        let root = [0x53; 48];
+        let store = FileMonotonicStore::open(&authority).unwrap();
+        store.register(root).unwrap();
+        let active = store.activate(root, 0).unwrap();
+        let mut state = DiskState {
+            epoch: value,
+            root,
+            seed: Zeroizing::new([0x54; 32]),
+            sequence: 0,
+            fence: active.fence,
+            burned: vec![0; ordinal + 1],
+        };
+        persist(&path, &state).unwrap();
+        let backup = fs::read(&path).unwrap();
+        let reserved = store.reserve(root, active.fence, 0, ordinal).unwrap();
+        state.sequence = reserved.sequence;
+        state.burned[ordinal] = 1;
+        persist(&path, &state).unwrap();
+        drop(store);
+        let store = FileMonotonicStore::open(&authority).unwrap();
+        let observed = store.inspect(root).unwrap();
+        assert_eq!(observed.sequence, 1);
+        assert_eq!(observed.burned, BTreeSet::from([ordinal]));
+        assert_eq!(read_state(&path).unwrap().burned[ordinal], 1);
+        let current = store.activate(root, 1).unwrap();
+        assert!(matches!(
+            store.reserve(root, active.fence, 1, ordinal - 1),
+            Err(SignerError::Fenced)
+        ));
+        assert!(matches!(
+            store.reserve(root, current.fence, 1, ordinal),
+            Err(SignerError::AlreadyUsed)
+        ));
+        fs::write(&path, backup).unwrap();
+        let restored = read_state(&path).unwrap();
+        assert_eq!(restored.sequence, 0);
+        assert!(matches!(
+            store.activate(root, restored.sequence),
+            Err(SignerError::RollbackDetected)
+        ));
+        assert_eq!(
+            store.inspect(root).unwrap().burned,
+            BTreeSet::from([ordinal])
+        );
+    }
+
+    #[test]
+    fn extended_epoch_authority_count_preserves_old_and_maximum_file_bounds() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("authority");
+        let root = [0x65; 48];
+        let maximum = crate::ax::AX_MAX_SLOTS as usize * AX_KEYS_PER_SLOT;
+        for count in [234_001, maximum] {
+            let expected = (0..count).collect::<BTreeSet<_>>();
+            let records = BTreeMap::from([(
+                root,
+                MonotonicRecord {
+                    sequence: count as u64,
+                    fence: 2,
+                    burned: expected.clone(),
+                },
+            )]);
+            write_records(&path, &records).unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().len(), 80 + 4 * count as u64);
+            let reopened = FileMonotonicStore::open(&path).unwrap();
+            let actual = reopened.inspect(root).unwrap();
+            assert_eq!(actual.sequence, count as u64);
+            assert_eq!(actual.fence, 2);
+            assert_eq!(actual.burned, expected);
+        }
+        let mut above = fs::read(&path).unwrap();
+        above[60..68].copy_from_slice(&(maximum as u64 + 1).to_le_bytes());
+        above[76..80].copy_from_slice(&(maximum as u32 + 1).to_le_bytes());
+        above.extend_from_slice(&(maximum as u32).to_le_bytes());
+        fs::write(&path, above).unwrap();
+        assert!(matches!(
+            read_records(&path),
+            Err(SignerError::CorruptState)
+        ));
+        assert!(matches!(
+            FileMonotonicStore::open(&path),
+            Err(SignerError::CorruptState)
+        ));
+    }
+
+    #[test]
+    fn extended_epoch_release_journal_rejects_oversize_before_body_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("signer");
+        let store = Arc::new(FileMonotonicStore::open(directory.path().join("authority")).unwrap());
+        let signer = DurableConsensusSigner::create(
+            &path,
+            epoch(),
+            &crate::crypto::FalconKeypair::generate(),
+            store.clone(),
+        )
+        .unwrap();
+        drop(signer.released().unwrap());
+        let state_before = fs::read(&path).unwrap();
+        let monotonic_before = fs::read(directory.path().join("authority")).unwrap();
+        assert!(
+            56 + u64::from(crate::ax::AX_MAX_SLOTS) * AX_KEYS_PER_SLOT as u64 * 2048
+                < MAX_RELEASE_JOURNAL_BYTES
+        );
+        let file = File::options().write(true).open(&signer.journal).unwrap();
+        file.set_len(MAX_RELEASE_JOURNAL_BYTES + 1).unwrap();
+        drop(file);
+        assert!(matches!(signer.released(), Err(SignerError::CorruptState)));
+        assert_eq!(
+            fs::metadata(&signer.journal).unwrap().len(),
+            MAX_RELEASE_JOURNAL_BYTES + 1
+        );
+        assert_eq!(fs::read(&path).unwrap(), state_before);
+        assert_eq!(
+            fs::read(directory.path().join("authority")).unwrap(),
+            monotonic_before
+        );
+    }
+
     fn epoch() -> AxEpoch {
         AxEpoch {
             chain: [1; 32],

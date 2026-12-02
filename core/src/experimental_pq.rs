@@ -9,7 +9,8 @@ use {
     agave_pq_crypto::{
         ax_state::{DurableConsensusSigner, FileMonotonicStore, IntentReconciliation},
         consensus::{
-            ConsensusPublicKey, PreparedEvidence, SignedEvidence, Validator as PqValidator,
+            CertificateKind, ConsensusPublicKey, MAX_SIGNED_EVIDENCE_WIRE_BYTES, PreparedEvidence,
+            SignedEvidence, Validator as PqValidator,
         },
         crypto::{Domain, FalconKeypair, FalconPublicKey, hash_commitment},
         network::{
@@ -68,8 +69,12 @@ use {
     solana_transaction_status::TransactionStatusMeta,
 };
 
+#[path = "experimental_pq_receiver.rs"]
+mod entry_receiver;
 #[path = "experimental_pq_pipeline.rs"]
 mod pipeline;
+#[path = "experimental_pq_start_gate.rs"]
+mod production_gate;
 use pipeline::{
     CandidateBodyJob, CandidateJob, CandidateOutput, FinalizationJob, JournalBarrier, JournalJob,
     PqPipeline, PreparationJob, ProducerJob, PublicationJob, ReconstructionJob,
@@ -82,6 +87,10 @@ const MAX_BLOCK_TRANSACTIONS: usize = 8192;
 const MAX_MEMPOOL_BYTES: usize = 256 * 1024 * 1024;
 const MAX_MEMPOOL_TRANSACTIONS: usize = 250_000;
 const MAX_BUFFERED_CANDIDATES: usize = 32;
+// Authenticated parent links are cheap metadata, not retained block bodies.
+// Keep enough links to cross a multi-thousand-slot catch-up gap without
+// repeatedly downloading the same descendant to rediscover its parent.
+const MAX_DEFERRED_REFETCHES: usize = 4096;
 const MAX_REPAIR_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PARENT_REPAIRS: usize = MAX_BUFFERED_CANDIDATES * 4;
 const MAX_PEER_REPAIR_RESPONSES: usize = 32;
@@ -144,6 +153,64 @@ struct DeferredRefetch {
     tier: RepairTier,
 }
 
+/// Classify each retained descriptor once, sharing the result of common
+/// ancestry suffixes. The state key includes the actual slot/parent pair:
+/// ancestor lookup prefers a retained body even if a descriptor with the same
+/// hash is also present. Neither a slot hint nor unknown ancestry proves stale.
+fn stale_refetches(
+    actual: BlockRef,
+    references: &BTreeMap<Commitment, DeferredRefetch>,
+    waiting: &BTreeMap<Commitment, BlockWitness>,
+    slots: &BTreeMap<Commitment, u64>,
+) -> (BTreeSet<Commitment>, usize) {
+    let mut memo = BTreeMap::new();
+    let mut obsolete = BTreeSet::new();
+    let mut visited = 0;
+    for (&hash, reference) in references {
+        let mut state = (reference.slot, reference.parent);
+        let mut path = Vec::new();
+        let stale = loop {
+            if let Some(&stale) = memo.get(&state) {
+                break stale;
+            }
+            visited += 1;
+            path.push(state);
+            let (slot, parent) = state;
+            if slot <= actual.slot {
+                break true;
+            }
+            if parent == actual.hash {
+                break false;
+            }
+            let previous = waiting
+                .get(&parent)
+                .map(|body| (body.marker.slot, body.marker.parent))
+                .or_else(|| references.get(&parent).map(|link| (link.slot, link.parent)));
+            let parent_slot = previous
+                .map(|(slot, _)| slot)
+                .or_else(|| slots.get(&parent).copied());
+            let Some(parent_slot) = parent_slot else {
+                break false;
+            };
+            if parent_slot <= actual.slot || parent_slot >= slot {
+                break true;
+            }
+            let Some((_, next)) = previous else {
+                break false;
+            };
+            // Strictly decreasing slots bound even malformed cyclic links.
+            state = (parent_slot, next);
+        };
+        for state in path {
+            memo.insert(state, stale);
+        }
+        if stale {
+            obsolete.insert(hash);
+        }
+    }
+    (obsolete, visited)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExperimentalPqPeer {
@@ -193,6 +260,24 @@ pub struct ExperimentalPqConfig {
     pub start_unix_ms: u64,
     #[serde(default)]
     pub prewarm_seed_verifier: bool,
+    /// Local incremental entry production. Consensus/recovery timing is unchanged.
+    #[serde(default)]
+    pub entry_streaming: bool,
+    #[serde(default = "default_entry_block_time_ms")]
+    pub entry_block_time_ms: u64,
+    #[serde(default = "default_entry_batch_coalesce_ms")]
+    pub entry_batch_coalesce_ms: u64,
+    /// Optional local rollout barrier. Repair and certification continue while
+    /// fresh production waits. Once opened, this gate is never polled again.
+    #[serde(default)]
+    pub production_start_gate_path: Option<PathBuf>,
+}
+
+fn default_entry_block_time_ms() -> u64 {
+    200
+}
+fn default_entry_batch_coalesce_ms() -> u64 {
+    50
 }
 
 fn default_execution_threads() -> usize {
@@ -227,6 +312,11 @@ impl ExperimentalPqConfig {
             "PQ timing bounds"
         );
         ensure!(
+            (1..=10_000).contains(&self.entry_block_time_ms)
+                && (1..=self.entry_block_time_ms).contains(&self.entry_batch_coalesce_ms),
+            "PQ local entry streaming timing bounds"
+        );
+        ensure!(
             (64..=MAX_BLOCK_BYTES).contains(&self.target_block_bytes),
             "PQ block target bounds"
         );
@@ -245,6 +335,12 @@ impl ExperimentalPqConfig {
                     .proposal_max_transactions
                     .is_none_or(|limit| (1..=self.max_transactions).contains(&limit)),
             "PQ local proposal limits exceed immutable validation bounds"
+        );
+        ensure!(
+            self.production_start_gate_path
+                .as_ref()
+                .is_none_or(|path| self.entry_streaming && path.is_absolute()),
+            "PQ production gate requires incremental entry mode and an absolute path"
         );
         let chain: [u8; 32] = decode_hex(&self.chain)?
             .try_into()
@@ -304,7 +400,11 @@ impl ExperimentalPqService {
     ) -> Result<Self> {
         config.validate()?;
         let (transaction_sender, ingress) = bounded(4096);
-        let status = Arc::new(RwLock::new(json!({"starting": true})));
+        let status = Arc::new(RwLock::new(json!({
+            "starting": true,
+            "production_gate_configured": config.production_start_gate_path.is_some(),
+            "production_gate_open": config.production_start_gate_path.is_none(),
+        })));
         // Fail startup synchronously if keys, recovery or role authentication fail.
         let mut node = PqNode::new(
             config,
@@ -624,6 +724,24 @@ impl RuntimeForks {
         self.executions.insert(candidate.reference.hash, executed);
         self.archives
             .insert(candidate.reference.hash, Arc::new(archive));
+        crate::experimental_pq_metrics::native_complete_whole(
+            crate::experimental_pq_metrics::Context {
+                slot: candidate.reference.slot,
+                block: Some(candidate.reference.hash),
+                candidate: None,
+                parent: Some(candidate.parent),
+                role: "receiver",
+            },
+            crate::experimental_pq_metrics::NativeStats {
+                transactions: transaction_count as u64,
+                payload_bytes: candidate.payload.len() as u64,
+                total_us: elapsed_us(started),
+                private_child_us,
+                native_execute_us: execution.timings.native_us,
+                bridge_us: execution.timings.bridge_us,
+                freeze_us,
+            },
+        );
         info!(
             "PQ phases stage=candidate slot={} transactions={} bytes={} decode_us={} \
              private_child_us={} native_execute_us={} bridge_us={} freeze_us={} capability_us={} \
@@ -720,9 +838,118 @@ fn promote_and_archive_with_hook(
         bank.clock().unix_timestamp,
         records,
     )?;
+    let archive_wal_us = elapsed_us(archive_started);
+    let compute = finalized_compute_metrics(records);
+    let (bank_cost_units, bank_cost_limit, bank_cost_transactions) = {
+        let tracker = bank.read_cost_tracker().unwrap();
+        (
+            tracker.block_cost(),
+            tracker.get_block_limit(),
+            tracker.transaction_count(),
+        )
+    };
+    info!(
+        "PQ pipeline stage=finalized_compute slot={} block_commitment={} transactions={} \
+         failed_transactions={} empty_block={} svm_cu_observed_transactions={} \
+         svm_cu_missing_transactions={} svm_cu_zero_transactions={} svm_cu_sum={} svm_cu_max={} \
+         transaction_cost_observed_transactions={} transaction_cost_missing_transactions={} \
+         transaction_cost_units_sum={} bank_cost_units={} bank_cost_limit={} \
+         bank_cost_transactions={}",
+        block.slot,
+        encode_hex(&block.hash),
+        records.len(),
+        compute.failed_transactions,
+        records.is_empty(),
+        compute.svm_observed_transactions,
+        records.len() - compute.svm_observed_transactions,
+        compute.svm_zero_transactions,
+        compute.svm_units_sum,
+        compute.svm_units_max,
+        compute.cost_observed_transactions,
+        records.len() - compute.cost_observed_transactions,
+        compute.cost_units_sum,
+        bank_cost_units,
+        bank_cost_limit,
+        bank_cost_transactions,
+    );
+    if std::env::var_os("SOLANA_METRICS_CONFIG").is_some() {
+        let values = [
+            ("slot", u128::from(block.slot)),
+            ("transactions", records.len() as u128),
+            ("failed_transactions", compute.failed_transactions as u128),
+            (
+                "svm_cu_observed_transactions",
+                compute.svm_observed_transactions as u128,
+            ),
+            (
+                "svm_cu_missing_transactions",
+                (records.len() - compute.svm_observed_transactions) as u128,
+            ),
+            (
+                "svm_cu_zero_transactions",
+                compute.svm_zero_transactions as u128,
+            ),
+            ("svm_cu_sum", compute.svm_units_sum),
+            ("svm_cu_max", u128::from(compute.svm_units_max)),
+            (
+                "transaction_cost_observed_transactions",
+                compute.cost_observed_transactions as u128,
+            ),
+            (
+                "transaction_cost_missing_transactions",
+                (records.len() - compute.cost_observed_transactions) as u128,
+            ),
+            ("transaction_cost_units_sum", compute.cost_units_sum),
+            ("bank_cost_units", u128::from(bank_cost_units)),
+            ("bank_cost_limit", u128::from(bank_cost_limit)),
+            ("bank_cost_transactions", u128::from(bank_cost_transactions)),
+        ];
+        let numeric_saturated = values.iter().any(|(_, value)| *value > i64::MAX as u128);
+        let mut point = solana_metrics::datapoint::DataPoint::new("pq_finalized_compute");
+        for (name, value) in values {
+            point.add_field_i64(name, i64::try_from(value).unwrap_or(i64::MAX));
+        }
+        point
+            .add_field_bool("empty_block", records.is_empty())
+            .add_field_bool("numeric_saturated", numeric_saturated);
+        solana_metrics::submit(point, log::Level::Info);
+    }
     // Archive failure is fail-stop: the certified root is never rolled back,
     // and the caller must not advance counters or compact repair history.
-    Ok((bank, promotion_us, elapsed_us(archive_started)))
+    Ok((bank, promotion_us, archive_wal_us))
+}
+
+// Metadata comes from the already-executed native SVM records. Missing values
+// stay distinct from measured zero; failed transactions still consumed units.
+// Admission cost units include more than executed SVM compute units, so retain
+// both measures. Use wide sums without changing any execution or cost limits.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FinalizedComputeMetrics {
+    failed_transactions: usize,
+    svm_observed_transactions: usize,
+    svm_zero_transactions: usize,
+    svm_units_sum: u128,
+    svm_units_max: u64,
+    cost_observed_transactions: usize,
+    cost_units_sum: u128,
+}
+
+fn finalized_compute_metrics(records: &[ExperimentalPqTransaction]) -> FinalizedComputeMetrics {
+    let mut metrics = FinalizedComputeMetrics::default();
+    for (_, status, _) in records {
+        metrics.failed_transactions += usize::from(status.status.is_err());
+        if let Some(units) = status.compute_units_consumed {
+            metrics.svm_observed_transactions += 1;
+            metrics.svm_zero_transactions += usize::from(units == 0);
+            metrics.svm_units_sum += u128::from(units);
+            metrics.svm_units_max = metrics.svm_units_max.max(units);
+        }
+        if let Some(units) = status.cost_units {
+            metrics.cost_observed_transactions += 1;
+            metrics.cost_units_sum += u128::from(units);
+        }
+    }
+    metrics
 }
 
 #[cfg(test)]
@@ -730,6 +957,53 @@ fn promote_and_archive_with_hook(
 struct ExecutionTimings {
     native_us: u64,
     bridge_us: u64,
+}
+
+// Bounded cumulative telemetry. Submission is explicit so RUST_LOG=warn cannot
+// silently disable configured metrics. The environment value is never read/logged.
+fn report_signature_work(snapshot: &agave_pq_crypto::observability::Snapshot) {
+    static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = elapsed_us(*STARTED.get_or_init(Instant::now)) / 1000 + 1;
+    let previous = LAST_MS.load(Ordering::Relaxed);
+    if previous != 0 && now.saturating_sub(previous) < 10_000 {
+        return;
+    }
+    if LAST_MS
+        .compare_exchange(previous, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    info!(
+        "PQ observability signature_work={}",
+        serde_json::to_string(snapshot).expect("signature telemetry")
+    );
+    let enabled = std::env::var_os("SOLANA_METRICS_CONFIG").is_some();
+    if !enabled {
+        return;
+    }
+    let signed = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+    let mut heartbeat = solana_metrics::datapoint::DataPoint::new("pq_observability");
+    heartbeat
+        .add_field_i64("schema_version", 1)
+        .add_field_i64("pid", i64::from(std::process::id()))
+        .add_field_i64("uptime_ms", signed(now))
+        .add_field_bool("signature_timers_enabled", true);
+    solana_metrics::submit(heartbeat, log::Level::Info);
+    for work in &snapshot.operations {
+        let mut point = solana_metrics::datapoint::DataPoint::new("pq_signature_work");
+        point
+            .add_tag("operation", work.operation)
+            .add_field_i64("count", signed(work.count))
+            .add_field_i64("failures", signed(work.failures))
+            .add_field_i64("cpu_samples", signed(work.cpu_samples))
+            .add_field_i64("wall_ns", signed(work.wall_ns))
+            .add_field_i64("cpu_ns", signed(work.cpu_ns))
+            .add_field_i64("max_wall_ns", signed(work.max_wall_ns))
+            .add_field_i64("max_cpu_ns", signed(work.max_cpu_ns));
+        solana_metrics::submit(point, log::Level::Info);
+    }
 }
 
 fn elapsed_us(started: Instant) -> u64 {
@@ -1025,6 +1299,11 @@ struct PreparedReuseReadiness {
 #[cfg(test)]
 thread_local! {
     static PROPOSAL_SNAPSHOT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // A test may demand MORE headroom, never raise the real evidence cap or
+    // accept a witness with less than the production maximum-wire reserve.
+    static LOCAL_EVIDENCE_RESERVATION: std::cell::Cell<usize> = const {
+        std::cell::Cell::new(MAX_SIGNED_EVIDENCE_WIRE_BYTES)
+    };
 }
 
 #[cfg(test)]
@@ -1418,6 +1697,11 @@ struct PeerOutbound {
     repair_evidence: BTreeSet<Commitment>,
     repairs: VecDeque<Commitment>,
     queued_repairs: BTreeSet<Commitment>,
+    // Removing queue entries preserves order. Enqueueing or changing any
+    // referenced request priority invalidates this cached ordering fact.
+    repairs_ordered: bool,
+    #[cfg(test)]
+    repair_sorts: usize,
     blocks: VecDeque<(Commitment, usize)>,
     queued_blocks: BTreeSet<Commitment>,
     repair_blocks: BTreeSet<Commitment>,
@@ -1573,6 +1857,13 @@ fn compact_evidence_packets(
 struct CandidateCryptoTimings {
     authentication_us: u64,
     reconstruction_us: u64,
+    first_shred: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct SlotLifecycle {
+    origin: Instant,
+    offsets: crate::experimental_pq_metrics::LifecycleOffsets,
 }
 
 struct CoordinatorTimings {
@@ -1602,6 +1893,56 @@ impl std::fmt::Display for JournalShutdownResolved {
     }
 }
 impl std::error::Error for JournalShutdownResolved {}
+
+/// Bounded diagnostics for rejected input; these never change admission rules.
+#[derive(Default)]
+struct PacketRejections {
+    by_stage_and_reason: BTreeMap<String, u64>,
+    logged_samples: u64,
+}
+
+impl PacketRejections {
+    const MAX_REASONS: usize = 64;
+    const MAX_LOG_SAMPLES: u64 = 32;
+
+    fn record(&mut self, stage: &'static str, error: &anyhow::Error) -> bool {
+        // Only finite, typed error variants become keys. Unstructured messages
+        // are sampled below, never used as unbounded map keys or metric tags.
+        let reason = if let Some(error) = error.downcast_ref::<QuantumglowError>() {
+            format!("quantumglow.{error:?}")
+        } else if let Some(error) = error.downcast_ref::<NetworkError>() {
+            format!("network.{error:?}")
+        } else if let Some(error) =
+            error.downcast_ref::<agave_pq_crypto::consensus::ConsensusError>()
+        {
+            format!("consensus.{error:?}")
+        } else {
+            "other".to_owned()
+        };
+        let mut key = format!("{stage}:{reason}");
+        if !self.by_stage_and_reason.contains_key(&key)
+            && self.by_stage_and_reason.len() >= Self::MAX_REASONS
+        {
+            key = "overflow".to_owned();
+        }
+        let count = self.by_stage_and_reason.entry(key).or_default();
+        *count = count.saturating_add(1);
+        if *count <= 2 && self.logged_samples < Self::MAX_LOG_SAMPLES {
+            self.logged_samples += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn status(&self) -> Value {
+        json!({
+            "by_stage_and_reason": self.by_stage_and_reason,
+            "logged_samples": self.logged_samples,
+            "log_sample_limit": Self::MAX_LOG_SAMPLES,
+        })
+    }
+}
 
 fn fatal_receive_error(error: &anyhow::Error) -> bool {
     // Peer encoding/signature/admission failures may be rejected. A durable
@@ -1705,6 +2046,7 @@ struct EvidenceAuthenticationProbe {
 
 struct PqNode {
     public: ExperimentalPqConfig,
+    production_gate: production_gate::ProductionStartGate,
     local: Pubkey,
     chain: [u8; 32],
     leader: Arc<FalconKeypair>,
@@ -1736,15 +2078,19 @@ struct PqNode {
     pending: VecDeque<Action>,
     production: Option<Production>,
     pipeline: Option<PqPipeline>,
+    entry_receiver: Option<entry_receiver::EntryReceiver>,
     pending_finalizations: VecDeque<BlockRef>,
     speculative_ids: BTreeMap<u64, BTreeSet<Commitment>>,
     streaming: BTreeMap<Commitment, StreamingProposal>,
     resume_intents: BTreeMap<u64, solana_ledger::blockstore::ExperimentalPqProposalIntent>,
+    // Once claimed, even an incomplete stream may never sign another prefix.
+    entry_stream_slots: BTreeSet<u64>,
     receiving_batch: bool,
     received_evidence: Option<ReceivedEvidenceGroup>,
     completion_attempts: BTreeSet<(u64, Commitment)>,
     assemblers: BTreeMap<(u64, Commitment), CandidateAssembler>,
     candidate_timings: BTreeMap<(u64, Commitment), CandidateCryptoTimings>,
+    slot_lifecycle: BTreeMap<(u64, Commitment, Option<Commitment>), SlotLifecycle>,
     markers: BTreeMap<(u64, Commitment), FinalMarker>,
     blocks: BTreeMap<Commitment, BlockWitness>,
     block_slots: BTreeMap<Commitment, u64>,
@@ -1771,6 +2117,7 @@ struct PqNode {
     submitted: u64,
     finalized_transactions: u64,
     invalid_packets: u64,
+    packet_rejections: PacketRejections,
     send_rejected: u64,
     last_retry: Instant,
 }
@@ -1925,6 +2272,8 @@ impl PqNode {
             }),
         };
         let machine = Quantumglow::new(config, local.to_bytes(), validators)?;
+        let production_gate =
+            production_gate::ProductionStartGate::new(public.production_start_gate_path.clone());
         let mut node = Self {
             outbound: public
                 .peers
@@ -1941,6 +2290,7 @@ impl PqNode {
                 })
                 .collect(),
             public,
+            production_gate,
             local,
             chain,
             leader,
@@ -1979,15 +2329,18 @@ impl PqNode {
             pending: VecDeque::new(),
             production: None,
             pipeline: None,
+            entry_receiver: None,
             pending_finalizations: VecDeque::new(),
             speculative_ids: BTreeMap::new(),
             streaming: BTreeMap::new(),
             resume_intents: BTreeMap::new(),
+            entry_stream_slots: BTreeSet::new(),
             receiving_batch: false,
             received_evidence: None,
             completion_attempts: BTreeSet::new(),
             assemblers: BTreeMap::new(),
             candidate_timings: BTreeMap::new(),
+            slot_lifecycle: BTreeMap::new(),
             markers: BTreeMap::new(),
             blocks: BTreeMap::new(),
             block_slots: BTreeMap::from([(anchor, root.slot())]),
@@ -2011,6 +2364,7 @@ impl PqNode {
             submitted: 0,
             finalized_transactions: 0,
             invalid_packets: 0,
+            packet_rejections: PacketRejections::default(),
             send_rejected: 0,
             last_retry: Instant::now(),
         };
@@ -2132,6 +2486,36 @@ impl PqNode {
             }
         }
         let recovered_root = node.bank_forks.read().unwrap().root();
+        for record in node.blockstore.get_experimental_pq_entry_streams(
+            node.public.first_slot,
+            node.public.first_slot + node.public.slot_count - 1,
+        )? {
+            let begin = record.begin;
+            ensure!(
+                begin.chain == node.chain && begin.epoch == node.public.epoch,
+                "PQ recovered entry stream role differs"
+            );
+            node.entry_stream_slots.insert(begin.slot);
+            if let Some(complete) = record.complete
+                && begin.slot > recovered_root
+            {
+                let bytes = node
+                    .blockstore
+                    .get_experimental_pq_block(begin.slot, complete.block_commitment)?
+                    .context("PQ completed entry stream witness absent")?;
+                let witness = BlockWitness::decode(&bytes)?;
+                ensure!(
+                    witness.marker.slot == begin.slot
+                        && witness.marker.candidate == begin.candidate
+                        && witness.marker.parent == begin.parent
+                        && witness.marker.block_commitment == complete.block_commitment,
+                    "PQ completed entry stream identity differs"
+                );
+                // The ordinary complete/retry path authenticates and executes
+                // these exact signed bytes; no stream is reconstructed/resealed.
+                node.proposed.insert(begin.slot, witness);
+            }
+        }
         for slot in node.public.first_slot..node.public.first_slot + node.public.slot_count {
             if slot <= recovered_root || node.proposed.contains_key(&slot) {
                 continue;
@@ -2190,6 +2574,9 @@ impl PqNode {
     }
 
     fn production_parent(&self, slot: u64) -> Option<Commitment> {
+        if self.entry_stream_slots.contains(&slot) && !self.proposed.contains_key(&slot) {
+            return None;
+        }
         let parents = self.machine.ready_parents(slot);
         let fixed = self
             .proposed
@@ -2324,11 +2711,12 @@ impl PqNode {
     }
 
     fn native_bank_capacity(&self) -> usize {
+        let prefix_banks = self.entry_receiver_reserved();
         #[cfg(test)]
         if let Some(pipeline) = &self.pipeline {
-            return pipeline.native_bank_capacity;
+            return pipeline.native_bank_capacity.saturating_sub(prefix_banks);
         }
-        MAX_NATIVE_CANDIDATE_BANKS
+        MAX_NATIVE_CANDIDATE_BANKS.saturating_sub(prefix_banks)
     }
 
     fn reject_peer_candidate(
@@ -2355,7 +2743,13 @@ impl PqNode {
         self.markers.remove(&index);
         self.deferred_refetches.remove(&hash);
         self.durable_block_slots.remove(&hash);
-        self.parent_repairs.remove(&hash);
+        if self.parent_repairs.remove(&hash).is_some() {
+            // This rejection path leaves queued requests for normal pruning;
+            // their missing-map priority has therefore changed to default.
+            for queue in self.outbound.values_mut() {
+                queue.repairs_ordered = false;
+            }
+        }
         if let Some(witness) = self.waiting_parents.remove(&hash) {
             self.waiting_parent_bytes = self
                 .waiting_parent_bytes
@@ -2365,7 +2759,7 @@ impl PqNode {
         if let Some(pipeline) = &mut self.pipeline {
             pipeline.executing.remove(&hash);
         }
-        self.invalid_packets += 1;
+        self.reject_packet("peer_candidate", &anyhow!(reason.to_owned()));
         warn!(
             "PQ rejected peer candidate slot={} reason={}",
             index.0, reason
@@ -2441,6 +2835,19 @@ impl PqNode {
             // when its capability/result returns, including after rejection.
         }
         Ok(())
+    }
+
+    fn reject_packet(&mut self, stage: &'static str, error: &anyhow::Error) {
+        self.invalid_packets = self.invalid_packets.saturating_add(1);
+        if self.packet_rejections.record(stage, error) {
+            // No packet bytes or signer/configuration material are inspected.
+            // Sampling and UTF-8-safe truncation bound attacker-controlled logs.
+            let reason = format!("{error:#}").chars().take(1024).collect::<String>();
+            info!(
+                "PQ rejected input stage={} total={} reason={}",
+                stage, self.invalid_packets, reason
+            );
+        }
     }
 
     fn ensure_journal_ready(&self) -> Result<()> {
@@ -2763,16 +3170,26 @@ impl PqNode {
             || self
                 .machine
                 .pool()
-                .certificate_blocks(slot, true)
-                .contains(&hash)
+                .has_certificate(slot, CertificateKind::Notar, Some(hash), true)
+            || self.machine.pool().has_certificate(
+                slot,
+                CertificateKind::NotarFallback,
+                Some(hash),
+                true,
+            )
         {
             RepairTier::Certified
-        } else if self
-            .machine
-            .pool()
-            .certificate_blocks(slot, false)
-            .contains(&hash)
-        {
+        } else if self.machine.pool().has_certificate(
+            slot,
+            CertificateKind::Notar,
+            Some(hash),
+            false,
+        ) || self.machine.pool().has_certificate(
+            slot,
+            CertificateKind::NotarFallback,
+            Some(hash),
+            false,
+        ) {
             RepairTier::Weak
         } else {
             RepairTier::Signed
@@ -2804,7 +3221,12 @@ impl PqNode {
         }
         // Every stored marker has already passed the scheduled Falcon check.
         // These links affect service priority only, never native ancestry.
-        for marker in self.markers.values().chain(incoming) {
+        for marker in self.markers.values().chain(incoming).chain(
+            self.entry_receiver
+                .as_ref()
+                .into_iter()
+                .flat_map(|receiver| receiver.pending_terminal_markers()),
+        ) {
             links.insert(marker.block_commitment, (marker.slot, marker.parent));
         }
         for (&hash, &(slot, _)) in &links {
@@ -2858,12 +3280,23 @@ impl PqNode {
     ) -> Result<()> {
         let anchor = self.adopted_anchor()?;
         if self.waiting_parents.contains_key(&hash)
-            || self.runtime.lock().unwrap().banks.contains_key(&hash)
+            || self
+                .entry_receiver
+                .as_ref()
+                .is_some_and(|receiver| receiver.holds_authenticated_terminal(hash))
+            || {
+                let runtime = self.runtime.lock().unwrap();
+                runtime.banks.contains_key(&hash)
+                    || self.refetch_waits_for_native_parent(hash, &runtime)
+            }
             || self
                 .block_slots
                 .get(&hash)
                 .is_some_and(|slot| *slot <= anchor.slot && hash != anchor.hash)
         {
+            // Held bodies need no refetch. A discarded authenticated body's
+            // descriptor independently requests its parent before the body
+            // becomes useful again; remove any stale queued descendant fetch.
             self.forget_parent_request(hash);
             return Ok(());
         }
@@ -2883,7 +3316,13 @@ impl PqNode {
         }
         let now = self.now();
         let retry = self.parent_repairs.entry(hash).or_default();
-        retry.priority = retry.priority.min(priority);
+        let previous_priority = retry.priority;
+        retry.priority = previous_priority.min(priority);
+        if retry.priority != previous_priority {
+            for queue in self.outbound.values_mut() {
+                queue.repairs_ordered = false;
+            }
+        }
         if !retry.ready(now) {
             return Ok(());
         }
@@ -2893,19 +3332,107 @@ impl PqNode {
         self.broadcast(&frame);
         let requests = &self.parent_repairs;
         for queue in self.outbound.values_mut() {
-            queue.repairs.make_contiguous().sort_by_key(|hash| {
-                requests
-                    .get(hash)
-                    .map_or_else(RepairPriority::default, |retry| retry.priority)
-            });
+            if !queue.repairs_ordered {
+                queue.repairs.make_contiguous().sort_by_key(|hash| {
+                    requests
+                        .get(hash)
+                        .map_or_else(RepairPriority::default, |retry| retry.priority)
+                });
+                queue.repairs_ordered = true;
+                #[cfg(test)]
+                {
+                    queue.repair_sorts += 1;
+                }
+            }
         }
         Ok(())
     }
 
+    fn native_repair_parent_ready(&self, parent: Commitment, runtime: &RuntimeForks) -> bool {
+        // Match complete_candidate/dispatch_ready_candidates. These exact
+        // native capabilities permit execution; a descriptor never does.
+        runtime.banks.contains_key(&parent)
+            || self
+                .pipeline
+                .as_ref()
+                .is_some_and(|pipeline| pipeline.private_parents.contains_key(&parent))
+    }
+
+    fn refetch_waits_for_native_parent(&self, hash: Commitment, runtime: &RuntimeForks) -> bool {
+        self.deferred_refetches
+            .get(&hash)
+            .is_some_and(|reference| !self.native_repair_parent_ready(reference.parent, runtime))
+    }
+
+    fn repair_frontier_status(&self) -> Value {
+        let tier = |tier| match tier {
+            RepairTier::Certified => "certified",
+            RepairTier::Weak => "weak",
+            RepairTier::Signed => "signed",
+        };
+        // Only bounded repair metadata is visited, never the consensus pool.
+        let requested = self
+            .parent_repairs
+            .iter()
+            .min_by_key(|(hash, retry)| (retry.priority, **hash))
+            .map(|(hash, retry)| {
+                json!({
+                    "hash": encode_hex(hash),
+                    "priority_slot": retry.priority.slot,
+                    "tier": tier(retry.priority.tier),
+                })
+            });
+        let waiting = self
+            .waiting_parents
+            .iter()
+            .min_by_key(|(hash, body)| (body.marker.slot, **hash))
+            .map(|(hash, body)| {
+                json!({
+                    "hash": encode_hex(hash),
+                    "parent": encode_hex(&body.marker.parent),
+                    "slot": body.marker.slot,
+                })
+            });
+        let refetch = self
+            .deferred_refetches
+            .iter()
+            .min_by_key(|(hash, reference)| (reference.slot, **hash))
+            .map(|(hash, reference)| {
+                json!({
+                    "hash": encode_hex(hash),
+                    "parent": encode_hex(&reference.parent),
+                    "slot": reference.slot,
+                    "retained_tier": tier(reference.tier),
+                })
+            });
+        json!({
+            "oldest_requested": requested,
+            "oldest_waiting": waiting,
+            "oldest_refetch": refetch,
+            "descriptor_limit": MAX_DEFERRED_REFETCHES,
+            "body_limit": MAX_BUFFERED_CANDIDATES,
+        })
+    }
+
     fn needed_parent_repairs(&self, actual: BlockRef) -> BTreeMap<Commitment, RepairPriority> {
         let certified = self.certified_ancestry(None);
+        let runtime = self.runtime.lock().unwrap();
         let mut needed = BTreeMap::new();
         let mut add = |hash, priority: RepairPriority| {
+            // Apply to every source of dependencies, including held children
+            // and certificates. The one descriptor pass below independently
+            // requests each missing parent, so no per-request ancestry walk
+            // or repeated descendant body reconstruction is needed.
+            if self.waiting_parents.contains_key(&hash)
+                || self
+                    .entry_receiver
+                    .as_ref()
+                    .is_some_and(|receiver| receiver.holds_authenticated_terminal(hash))
+                || runtime.banks.contains_key(&hash)
+                || self.refetch_waits_for_native_parent(hash, &runtime)
+            {
+                return;
+            }
             let current = needed.entry(hash).or_insert(priority);
             *current = (*current).min(priority);
         };
@@ -2914,13 +3441,38 @@ impl PqNode {
             priority.slot = priority.slot.saturating_sub(1);
             add(witness.marker.parent, priority);
         }
-        let runtime = self.runtime.lock().unwrap();
+        // Full-authenticated V2 terminals bypass waiting_parents while their
+        // incremental Bank is waiting for its exact native parent.
+        for marker in self
+            .entry_receiver
+            .as_ref()
+            .into_iter()
+            .flat_map(|receiver| receiver.pending_terminal_markers())
+        {
+            if self
+                .entry_receiver
+                .as_ref()
+                .is_some_and(|receiver| receiver.holds_authenticated_terminal(marker.parent))
+            {
+                continue;
+            }
+            let mut priority = Self::marker_priority(marker, &certified);
+            priority.slot = priority.slot.saturating_sub(1);
+            add(marker.parent, priority);
+        }
         for (&hash, reference) in &self.deferred_refetches {
+            if self
+                .entry_receiver
+                .as_ref()
+                .is_some_and(|receiver| receiver.holds_authenticated_terminal(hash))
+            {
+                continue;
+            }
             let priority = RepairPriority {
                 tier: certified.get(&hash).copied().unwrap_or(RepairTier::Signed),
                 slot: reference.slot,
             };
-            if runtime.banks.contains_key(&reference.parent) {
+            if self.native_repair_parent_ready(reference.parent, &runtime) {
                 add(hash, priority);
             } else {
                 add(
@@ -2952,10 +3504,10 @@ impl PqNode {
                     // A deferred body must wait for its parent, not repeatedly
                     // consume the full body cache while ancestry descends.
                     if !self.waiting_parents.contains_key(&hash)
-                        && self
-                            .deferred_refetches
-                            .get(&hash)
-                            .is_none_or(|reference| runtime.banks.contains_key(&reference.parent))
+                        && !self
+                            .entry_receiver
+                            .as_ref()
+                            .is_some_and(|receiver| receiver.holds_authenticated_terminal(hash))
                     {
                         add(
                             hash,
@@ -3333,7 +3885,7 @@ impl PqNode {
                         break;
                     }
                     Err(error) => {
-                        self.invalid_packets += 1;
+                        self.reject_packet("local_ingress", &error);
                         debug!("rejected PQ local ingress: {error:#}");
                     }
                 }
@@ -3646,7 +4198,7 @@ impl PqNode {
                     // capacity event, never invalid cryptographic evidence.
                     self.peer_ingress_full_events += 1;
                 } else {
-                    self.invalid_packets += 1;
+                    self.reject_packet("frame", &error);
                     debug!("rejected PQ frame: {error:#}");
                 }
             }
@@ -3663,7 +4215,7 @@ impl PqNode {
                 if fatal_receive_error(&error) {
                     return Err(error);
                 }
-                self.invalid_packets += 1;
+                self.reject_packet("completed_frame_batch", &error);
                 debug!("rejected PQ completed frame batch: {error:#}");
             }
         }
@@ -3731,6 +4283,7 @@ impl PqNode {
     fn receive_verified_shred(&mut self, verified: VerifiedShred) -> Result<()> {
         let context = &verified.shred().metadata.context;
         let index = (context.slot, context.candidate);
+        let parent = context.parent;
         if self.completed_candidates.contains(&index)
             || self
                 .pipeline
@@ -3762,6 +4315,7 @@ impl PqNode {
             .get_mut(&index)
             .unwrap()
             .insert_verified(verified)?;
+        self.record_first_entry_shred(index, parent);
         self.try_complete(index)
     }
 
@@ -3835,6 +4389,7 @@ impl PqNode {
     fn receive_decoded_shred(&mut self, shred: AuthenticatedShred) -> Result<()> {
         self.ensure_journal_ready()?;
         let context = &shred.metadata.context;
+        let parent = context.parent;
         ensure!(
             context.slot >= self.public.first_slot
                 && context.slot < self.public.first_slot + self.public.slot_count,
@@ -3873,6 +4428,7 @@ impl PqNode {
             );
         }
         self.assemblers.get_mut(&index).unwrap().insert(shred)?;
+        self.record_first_entry_shred(index, parent);
         self.try_complete(index)?;
         Ok(())
     }
@@ -3972,6 +4528,7 @@ impl PqNode {
             self.completion_attempts.insert(index);
             return Ok(());
         }
+        self.receive_entry_prefixes(index)?;
         let Some(marker) = self.markers.get(&index).cloned() else {
             return Ok(());
         };
@@ -4034,7 +4591,7 @@ impl PqNode {
     fn remember_refetch(&mut self, marker: &FinalMarker, priority: RepairPriority) {
         let hash = marker.block_commitment;
         if !self.deferred_refetches.contains_key(&hash)
-            && self.deferred_refetches.len() >= MAX_BUFFERED_CANDIDATES
+            && self.deferred_refetches.len() >= MAX_DEFERRED_REFETCHES
         {
             let certified = self.certified_ancestry(Some(marker));
             let (evict, worst) = self
@@ -4073,6 +4630,13 @@ impl PqNode {
                 tier: priority.tier,
             },
         );
+        let waits = {
+            let runtime = self.runtime.lock().unwrap();
+            self.refetch_waits_for_native_parent(hash, &runtime)
+        };
+        if waits {
+            self.forget_parent_request(hash);
+        }
     }
 
     fn defer_candidate(&mut self, witness: BlockWitness) -> Result<()> {
@@ -4167,6 +4731,14 @@ impl PqNode {
             return Ok(());
         }
         if self.blocks.contains_key(&hash) {
+            return Ok(());
+        }
+        if self
+            .entry_receiver
+            .as_ref()
+            .is_some_and(|receiver| receiver.contains(index))
+        {
+            self.finish_entry_candidate(witness, candidate)?;
             return Ok(());
         }
         if self
@@ -4306,11 +4878,94 @@ impl PqNode {
         Ok(())
     }
 
+    fn record_slot_lifecycle(
+        &mut self,
+        context: crate::experimental_pq_metrics::Context,
+        event: &'static str,
+    ) {
+        use crate::experimental_pq_metrics::{self as metrics, LifecycleOffsets};
+        let parent = context.parent.unwrap_or([0; 48]);
+        let key = (context.slot, parent, context.candidate);
+        if event == "parent_ready" {
+            // DATA can precede this authorization observation. Preserve each
+            // exact branch's earlier origin, and add only the now-observed
+            // milestone rather than inventing a zero/earlier ParentReady.
+            for ((slot, observed_parent, _), tracking) in &mut self.slot_lifecycle {
+                if *slot == context.slot && *observed_parent == parent {
+                    let offset = elapsed_us(tracking.origin);
+                    tracking.offsets.parent_ready.get_or_insert(offset);
+                }
+            }
+        }
+        if !self.slot_lifecycle.contains_key(&key) {
+            let inherited = self
+                .slot_lifecycle
+                .get(&(context.slot, parent, None))
+                .cloned();
+            while self.slot_lifecycle.len() >= MAX_NATIVE_CANDIDATE_BANKS {
+                self.slot_lifecycle.pop_first();
+            }
+            self.slot_lifecycle.insert(
+                key,
+                inherited.unwrap_or_else(|| SlotLifecycle {
+                    origin: Instant::now(),
+                    offsets: LifecycleOffsets::default(),
+                }),
+            );
+        }
+        let tracking = self.slot_lifecycle.get_mut(&key).unwrap();
+        let offset = elapsed_us(tracking.origin);
+        let field = match event {
+            "first_shred" => Some(&mut tracking.offsets.first_shred),
+            "parent_ready" => Some(&mut tracking.offsets.parent_ready),
+            "vote_notarize_released" => Some(&mut tracking.offsets.vote_notarize),
+            "vote_skip_released" => Some(&mut tracking.offsets.vote_skip),
+            "finalized" => Some(&mut tracking.offsets.finalized),
+            _ => None,
+        };
+        if let Some(field) = field {
+            field.get_or_insert(offset);
+        }
+        metrics::lifecycle(context, event, tracking.offsets);
+    }
+
     fn drive(&mut self) -> Result<()> {
         self.ensure_journal_ready()?;
-        while let Some(action) = self.pending.pop_front() {
+        let mut deferred = VecDeque::new();
+        let mut remaining_after_block = None;
+        loop {
+            if remaining_after_block == Some(0) {
+                break;
+            }
+            let Some(action) = self.pending.pop_front() else {
+                break;
+            };
+            if let Some(remaining) = &mut remaining_after_block {
+                *remaining -= 1;
+            }
             match action {
                 Action::Broadcast(message) => {
+                    #[cfg(not(test))]
+                    let reservation = MAX_SIGNED_EVIDENCE_WIRE_BYTES;
+                    #[cfg(test)]
+                    let reservation = LOCAL_EVIDENCE_RESERVATION
+                        .with(|bytes| bytes.get().max(MAX_SIGNED_EVIDENCE_WIRE_BYTES));
+                    if !deferred.is_empty()
+                        || !self.machine.pool().can_retain_local_message(
+                            self.local.to_bytes(),
+                            &message,
+                            reservation,
+                        )?
+                    {
+                        // The decision is already durable, but no Ax role is
+                        // reconciled or burned until its own receive can fit.
+                        // Preserve Broadcast FIFO and scan only this original
+                        // remainder for causal repair/finalization work. New
+                        // actions wait behind these exact deferred intents.
+                        deferred.push_back(Action::Broadcast(message));
+                        remaining_after_block.get_or_insert(self.pending.len());
+                        continue;
+                    }
                     let evidence = match self.signer.reconcile_intent(&message)? {
                         IntentReconciliation::Released(evidence) => *evidence,
                         IntentReconciliation::Available { .. } => self.signer.sign(message)?,
@@ -4321,6 +4976,7 @@ impl PqNode {
                     };
                     let mut frame = vec![3];
                     frame.extend_from_slice(&evidence.encode()?);
+                    let released_message = evidence.message.clone();
                     let id = hash_commitment(b"agave-pq-evidence-wire-v1", &[&frame[1..]]);
                     if !self.seen_evidence.contains(&id) {
                         let actions = self.machine.receive(evidence, self.now())?;
@@ -4328,9 +4984,49 @@ impl PqNode {
                         self.pending.extend(actions);
                         self.seen_evidence.insert(id);
                     }
+                    use agave_pq_crypto::consensus::MessageKind;
+                    let event = match released_message.kind {
+                        MessageKind::NotarVote | MessageKind::NotarFallbackVote => {
+                            Some("vote_notarize_released")
+                        }
+                        MessageKind::SkipVote | MessageKind::SkipFallbackVote => {
+                            Some("vote_skip_released")
+                        }
+                        MessageKind::FinalVote => Some("vote_finalize_released"),
+                        _ => None,
+                    };
+                    if let Some(event) = event {
+                        let witness = released_message.block.and_then(|hash| {
+                            self.blocks.get(&hash).or_else(|| {
+                                self.proposed
+                                    .values()
+                                    .find(|witness| witness.marker.block_commitment == hash)
+                            })
+                        });
+                        let context = crate::experimental_pq_metrics::Context {
+                            slot: released_message.slot,
+                            block: released_message.block,
+                            candidate: witness.map(|w| w.marker.candidate),
+                            parent: witness.map(|w| w.marker.parent),
+                            role: "consensus",
+                        };
+                        // Both durable signer release and its own receive/WAL
+                        // barrier succeeded. This is not queued vote intent.
+                        self.record_slot_lifecycle(context, event);
+                    }
                     self.broadcast(&frame);
                 }
                 Action::ParentReady { slot, mut parent } => {
+                    self.record_slot_lifecycle(
+                        crate::experimental_pq_metrics::Context {
+                            slot,
+                            block: None,
+                            candidate: None,
+                            parent: Some(parent),
+                            role: "consensus",
+                        },
+                        "parent_ready",
+                    );
                     info!(
                         "PQ pipeline stage=parent_ready slot={} parent={} clock_ms={} \
                          native_root={}",
@@ -4409,6 +5105,11 @@ impl PqNode {
                                 next = slot + self.public.window_size;
                                 break;
                             }
+                            None if self.entry_stream_slots.contains(&next) => {
+                                // Partial stream is burned for this window.
+                                next = slot + self.public.window_size;
+                                break;
+                            }
                             None => break,
                         }
                     }
@@ -4424,12 +5125,34 @@ impl PqNode {
                 Action::Repair { block, .. } => {
                     self.request_repair(block)?;
                 }
-                Action::Finalized(block) => self.finalize(block)?,
+                Action::Finalized(block) => {
+                    let context = self
+                        .blocks
+                        .get(&block.hash)
+                        .map(|witness| crate::experimental_pq_metrics::Context {
+                            slot: block.slot,
+                            block: Some(block.hash),
+                            candidate: Some(witness.marker.candidate),
+                            parent: Some(witness.marker.parent),
+                            role: "consensus",
+                        })
+                        .unwrap_or(crate::experimental_pq_metrics::Context {
+                            slot: block.slot,
+                            block: Some(block.hash),
+                            candidate: None,
+                            parent: None,
+                            role: "consensus",
+                        });
+                    self.record_slot_lifecycle(context, "finalized");
+                    self.finalize(block)?;
+                }
                 Action::Equivocation { validator, slot } => {
                     warn!("PQ equivocation at slot {slot} from {validator:?}")
                 }
             }
         }
+        deferred.append(&mut self.pending);
+        self.pending = deferred;
         Ok(())
     }
 
@@ -4538,6 +5261,9 @@ impl PqNode {
 
     fn prepare_next_leader(&mut self) -> Result<()> {
         self.ensure_journal_ready()?;
+        if self.public.entry_streaming {
+            return Ok(());
+        }
         let Some(pipeline) = &self.pipeline else {
             return Ok(());
         };
@@ -4711,6 +5437,9 @@ impl PqNode {
 
     fn prepare_same_leader(&mut self) -> Result<()> {
         self.ensure_journal_ready()?;
+        if self.public.entry_streaming {
+            return Ok(());
+        }
         let pipeline = self.pipeline.as_ref().unwrap();
         if pipeline.unsigned_preparation.busy || pipeline.unsigned_ready.is_some() {
             return Ok(());
@@ -4884,9 +5613,86 @@ impl PqNode {
         Ok(())
     }
 
+    fn feed_entry_stream(&mut self) -> Result<()> {
+        let Some(feed) = self
+            .pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.entry_feed.as_ref())
+        else {
+            return Ok(());
+        };
+        if feed.sender.is_full() {
+            return Ok(());
+        }
+        let maximum = self
+            .public
+            .proposal_max_transactions
+            .unwrap_or(self.public.max_transactions);
+        let target = self
+            .public
+            .proposal_target_block_bytes
+            .unwrap_or(self.public.target_block_bytes);
+        if feed.ids.len() >= maximum || feed.bytes >= target {
+            return Ok(());
+        }
+        let mut eligibility = ParentHashEligibility::new(&feed.parent);
+        let selected = self
+            .speculative_ids
+            .range(feed.production.first..feed.production.next)
+            .flat_map(|(_, ids)| ids.iter())
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let mut entries = Vec::new();
+        let mut bytes = 0;
+        for id in self.mempool_order.iter() {
+            if feed.ids.contains(id) || selected.contains(id) {
+                continue;
+            }
+            let Some(entry) = self.mempool.get(id) else {
+                continue;
+            };
+            if !eligibility.eligible(&entry.transaction) {
+                continue;
+            }
+            let size = entry.len() + 4;
+            if entries.len() + feed.ids.len() >= maximum || feed.bytes + bytes + size > target {
+                break;
+            }
+            bytes += size;
+            entries.push((*id, entry.clone()));
+        }
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let feed = self.pipeline.as_mut().unwrap().entry_feed.as_mut().unwrap();
+        let ids = entries.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        match feed.sender.try_send(entries) {
+            Ok(()) => {
+                // IDs are bounded by the existing proposal count. A send cannot
+                // retire admission; cancellation leaves every wire in the pool.
+                // The queued entries are immutable Arcs, never account copies.
+                feed.ids.extend(ids);
+                feed.bytes += bytes;
+                Ok(())
+            }
+            Err(crossbeam_channel::TrySendError::Full(_)) => Ok(()),
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                // A finished producer may be awaiting its owner result poll.
+                self.pipeline.as_mut().unwrap().entry_feed = None;
+                Ok(())
+            }
+        }
+    }
+
     fn produce(&mut self) -> Result<()> {
         self.ensure_journal_ready()?;
         self.retire_unowned_streams();
+        if !self.production_gate.poll()? {
+            return Ok(());
+        }
+        if self.public.entry_streaming {
+            self.feed_entry_stream()?;
+        }
         let Some(pipeline) = self.pipeline.as_ref() else {
             return Ok(());
         };
@@ -4940,7 +5746,9 @@ impl PqNode {
             self.production = None;
             return Ok(());
         }
-        if self.proposed.contains_key(&production.next) {
+        if self.proposed.contains_key(&production.next)
+            || self.entry_stream_slots.contains(&production.next)
+        {
             // An obsolete or superseded local result is still a used slot.
             // Never dispatch a fresh payload after its signed intent escaped.
             self.production = None;
@@ -5001,6 +5809,10 @@ impl PqNode {
                     observation.speculative_selected,
                     observation.deferred_blockhash_entries_scanned,
                 )
+            } else if self.public.entry_streaming
+                && !self.resume_intents.contains_key(&production.next)
+            {
+                (Vec::new(), 0, 0)
             } else {
                 self.proposal_entries(production, &parent)
             };
@@ -5052,6 +5864,7 @@ impl PqNode {
         // Full offered traffic streams without cadence sleeps. Empty/small
         // work coalesces so idle finite-epoch keys are not burned in a spin.
         if !ready
+            && !self.public.entry_streaming
             && !self.resume_intents.contains_key(&production.next)
             && self.now() < production.due
         {
@@ -5102,9 +5915,25 @@ impl PqNode {
                 .map(|intent| intent.payload.clone()),
             queued_at: Instant::now(),
             prepared,
+            entry_receiver: None,
             #[cfg(test)]
             intent_gate: self.pipeline.as_mut().unwrap().producer_intent_gate.take(),
+            #[cfg(test)]
+            entry_chunk_gate: None,
+            #[cfg(test)]
+            entry_first_seal_gate: None,
         };
+        let mut job = job;
+        if self.public.entry_streaming && job.fixed_payload.is_none() {
+            let (sender, receiver) = bounded(2);
+            job.entry_receiver = Some(receiver);
+            self.pipeline.as_mut().unwrap().entry_feed = Some(
+                pipeline::entry_stream::EntryFeed::new(production, job.parent.clone(), sender),
+            );
+            // Claim before dispatch; errors after this point are fail-stop and
+            // a later ParentReady must never authorize a second signed prefix.
+            self.entry_stream_slots.insert(production.next);
+        }
         let pipeline = self.pipeline.as_mut().unwrap();
         ensure!(
             pipeline.producer_reservation.is_none(),
@@ -5112,6 +5941,30 @@ impl PqNode {
         );
         pipeline.producer.submit(job)?;
         pipeline.producer_reservation = Some(production);
+        if self.public.entry_streaming {
+            let candidate = hash_commitment(
+                b"agave-pq-entry-stream-v2",
+                &[
+                    &self.chain,
+                    &self.public.epoch.to_le_bytes(),
+                    &production.next.to_le_bytes(),
+                    &production.parent,
+                ],
+            );
+            self.record_slot_lifecycle(
+                crate::experimental_pq_metrics::Context {
+                    slot: production.next,
+                    block: None,
+                    candidate: Some(candidate),
+                    parent: Some(production.parent),
+                    role: "producer",
+                },
+                "producer_dispatched",
+            );
+        }
+        if self.public.entry_streaming {
+            self.feed_entry_stream()?;
+        }
         if let Some(observation) = reuse_readiness {
             info!(
                 "PQ pipeline stage=producer_dispatch slot={} parent={} clock_ms={} snapshot_us={} \
@@ -5228,6 +6081,7 @@ impl PqNode {
         if self.pipeline.is_none() {
             return Ok(());
         }
+        self.poll_entry_receiver()?;
         self.retire_unowned_streams();
         self.poll_private_native_parent()?;
         self.poll_private_producer_parent()?;
@@ -5249,8 +6103,14 @@ impl PqNode {
                 .context("test post-stream-drain producer race barrier")?;
         }
         match self.pipeline.as_mut().unwrap().reconstruction.poll() {
-            Ok(Some(candidate)) => {
+            Ok(Some((candidate, reconstruction_us))) => {
                 self.pipeline.as_mut().unwrap().reconstructing = None;
+                self.record_crypto_timing(
+                    (candidate.marker().slot, candidate.marker().candidate),
+                    0,
+                    reconstruction_us,
+                );
+                self.report_entry_receive_complete(&candidate);
                 self.complete_verified(candidate)?;
             }
             Err(error) if error.downcast_ref::<NetworkError>().is_some() => {
@@ -5259,7 +6119,7 @@ impl PqNode {
                     self.completed_candidates.remove(&index);
                     self.candidate_timings.remove(&index);
                 }
-                self.invalid_packets += 1;
+                self.reject_packet("reconstruction", &error);
                 warn!("PQ rejected asynchronous reconstruction: {error:#}");
             }
             Err(error) => return Err(error),
@@ -5308,7 +6168,7 @@ impl PqNode {
                     self.candidate_timings.remove(&index);
                 }
                 self.invalidate_private_parent(rejected)?;
-                self.invalid_packets += 1;
+                self.reject_packet("native_candidate", &error);
                 warn!("PQ rejected asynchronous native candidate: {error:#}");
             }
             Err(error) => return Err(error),
@@ -5334,6 +6194,7 @@ impl PqNode {
             }
         };
         if let Some(output) = produced {
+            self.pipeline.as_mut().unwrap().entry_feed = None;
             // A fast producer may have emitted its private capability after
             // this turn's first drain. Bind it before releasing the reservation.
             self.poll_private_producer_parent()?;
@@ -5429,6 +6290,7 @@ impl PqNode {
                     witness: output.witness,
                     verified: output.verified,
                     blockstore: self.blockstore.clone(),
+                    body_already_durable: output.body_already_durable,
                 });
                 if self.production.is_some_and(|active| {
                     active.first == production.first
@@ -5440,7 +6302,12 @@ impl PqNode {
                         .then_some(Production {
                             next: production.next + 1,
                             parent: marker.block_commitment,
-                            due: self.now() + self.public.block_time_ms,
+                            due: self.now()
+                                + if self.public.entry_streaming {
+                                    0
+                                } else {
+                                    self.public.block_time_ms
+                                },
                             ..production
                         });
                 }
@@ -5459,6 +6326,16 @@ impl PqNode {
                 production.next,
                 self.now(),
                 anchor.slot
+            );
+            self.record_slot_lifecycle(
+                crate::experimental_pq_metrics::Context {
+                    slot: marker.slot,
+                    block: Some(marker.block_commitment),
+                    candidate: Some(marker.candidate),
+                    parent: Some(marker.parent),
+                    role: "producer",
+                },
+                "producer_complete",
             );
         }
         if let Some(output) = self.pipeline.as_mut().unwrap().publisher.poll()? {
@@ -5510,6 +6387,17 @@ impl PqNode {
                 self.now(),
                 output.block_wal_us
             );
+            let marker = &output.witness.marker;
+            self.record_slot_lifecycle(
+                crate::experimental_pq_metrics::Context {
+                    slot,
+                    block: Some(hash),
+                    candidate: Some(marker.candidate),
+                    parent: Some(marker.parent),
+                    role: "producer",
+                },
+                "proposal_published",
+            );
         }
         if !self.pipeline.as_ref().unwrap().publisher.busy
             && let Some(job) = self
@@ -5556,6 +6444,20 @@ impl PqNode {
                 elapsed_us(prune_started),
                 output.promotion_us,
                 elapsed_us(output.started)
+            );
+            let marker = self.blocks.get(&output.block.hash).map(|w| &w.marker);
+            // This callback records root publication by the coordinator. The
+            // archive worker's earlier completion has its own finalized_compute
+            // timing; do not conflate the two boundaries.
+            self.record_slot_lifecycle(
+                crate::experimental_pq_metrics::Context {
+                    slot: output.block.slot,
+                    block: Some(output.block.hash),
+                    candidate: marker.map(|m| m.candidate),
+                    parent: marker.map(|m| m.parent),
+                    role: "consensus",
+                },
+                "root_published",
             );
         }
         self.dispatch_finalization()?;
@@ -6083,44 +6985,20 @@ impl PqNode {
                 self.candidate_timings.remove(&index);
             }
         }
-        let mut obsolete = Vec::new();
-        for (&hash, reference) in &self.deferred_refetches {
-            let mut slot = reference.slot;
-            let mut parent = reference.parent;
-            let stale = loop {
-                if slot <= actual.slot {
-                    break true;
-                }
-                if parent == actual.hash {
-                    break false;
-                }
-                let previous = self
-                    .waiting_parents
-                    .get(&parent)
-                    .map(|witness| (witness.marker.slot, witness.marker.parent))
-                    .or_else(|| {
-                        self.deferred_refetches
-                            .get(&parent)
-                            .map(|reference| (reference.slot, reference.parent))
-                    });
-                let parent_slot = previous
-                    .map(|(slot, _)| slot)
-                    .or_else(|| self.block_slots.get(&parent).copied());
-                let Some(parent_slot) = parent_slot else {
-                    break false;
-                };
-                if parent_slot <= actual.slot || parent_slot >= slot {
-                    break true;
-                }
-                let Some((_, next)) = previous else {
-                    break false;
-                };
-                slot = parent_slot;
-                parent = next;
-            };
-            if stale || self.runtime.lock().unwrap().banks.contains_key(&hash) {
-                obsolete.push(hash);
-            }
+        let (mut obsolete, _) = stale_refetches(
+            actual,
+            &self.deferred_refetches,
+            &self.waiting_parents,
+            &self.block_slots,
+        );
+        {
+            let runtime = self.runtime.lock().unwrap();
+            obsolete.extend(
+                self.deferred_refetches
+                    .keys()
+                    .filter(|hash| runtime.banks.contains_key(*hash))
+                    .copied(),
+            );
         }
         for hash in obsolete {
             let reference = self.deferred_refetches.remove(&hash).unwrap();
@@ -6139,8 +7017,10 @@ impl PqNode {
             self.production = None;
         }
         let needed = self.needed_parent_repairs(actual);
+        let mut repair_priorities_changed = false;
         self.parent_repairs.retain(|hash, retry| {
             if let Some(priority) = needed.get(hash) {
+                repair_priorities_changed |= *priority < retry.priority;
                 retry.priority = retry.priority.min(*priority);
                 true
             } else {
@@ -6148,6 +7028,9 @@ impl PqNode {
             }
         });
         for queue in self.outbound.values_mut() {
+            if repair_priorities_changed {
+                queue.repairs_ordered = false;
+            }
             queue
                 .repairs
                 .retain(|hash| self.parent_repairs.contains_key(hash));
@@ -6216,6 +7099,7 @@ impl PqNode {
                 for queue in self.outbound.values_mut() {
                     if queue.queued_repairs.insert(hash) {
                         queue.repairs.push_back(hash);
+                        queue.repairs_ordered = false;
                     }
                 }
             }
@@ -6426,7 +7310,7 @@ impl PqNode {
                 }
                 self.completed_candidates.remove(&index);
                 self.candidate_timings.remove(&index);
-                self.invalid_packets = self.invalid_packets.saturating_add(1);
+                self.reject_packet("deferred_candidate", &error);
                 warn!("PQ rejected deferred native candidate: {error:#}");
             }
         }
@@ -6475,6 +7359,8 @@ impl PqNode {
     }
 
     fn update_status(&self) {
+        let signature_work = agave_pq_crypto::observability::snapshot();
+        report_signature_work(&signature_work);
         if let Some(transport) = &self.transport {
             for trace in transport.drain_block_traces() {
                 info!("PQ transport stage=block_timing {trace}");
@@ -6559,6 +7445,7 @@ impl PqNode {
             "streaming_candidates": self.streaming.len(),
             "streaming_frames": self.streaming.values().map(|stream| stream.frames.len()).sum::<usize>(),
             "candidate_jobs": pipeline.executing.len(), "recovered_proposal_intents": self.resume_intents.len(),
+            "entry_receiver": self.entry_receiver.as_ref().map(|receiver| receiver.diagnostics()),
         }));
         let runtime = self.runtime.lock().unwrap();
         let candidate_banks = runtime.banks.len().saturating_sub(1);
@@ -6574,7 +7461,7 @@ impl PqNode {
             .map(|bank| bank.transaction_count())
             .max()
             .unwrap();
-        *self.status.write().unwrap() = json!({"experimental_pq": true, "started": wall_ms() >= self.public.start_unix_ms, "validator": self.local.to_string(), "slot": bank.slot(), "bank_hash": bank.hash().to_string(), "last_blockhash": bank.last_blockhash().to_string(), "state_root": encode_hex(&bank_state(&bank)), "transactions": bank.transaction_count(), "finalized_transactions": self.finalized_transactions, "submitted": self.submitted, "mempool": self.mempool.len(), "mempool_bytes": self.mempool.bytes, "local_ingress_queued": self.ingress.len(), "pending_local_ingress": usize::from(self.pending_local_ingress.is_some()), "local_ingress_held": self.pending_local_ingress.is_some(), "local_ingress_full_events": self.local_ingress_full_events, "local_ingress_retry_attempts": self.local_ingress_retry_attempts, "peer_ingress_full_events": self.peer_ingress_full_events, "invalid_packets": self.invalid_packets, "send_rejected": self.send_rejected, "send_queue_retries": self.send_rejected, "pending_evidence": pending_evidence, "pending_block_cursors": pending_blocks, "pending_parent_blocks": self.waiting_parents.len(), "repair": {"waiting_parent_bytes": self.waiting_parent_bytes, "parent_requests": self.parent_repairs.len(), "responses": self.repair_responses.len(), "pending_responses": self.repair_responses.values().filter(|response| response.requested).count(), "cache_bodies": self.outbound_witnesses.len(), "cache_bytes": self.outbound_witnesses.values().map(repair_witness_bytes).sum::<usize>(), "cache_limit_bytes": MAX_REPAIR_BYTES, "durable_lookup_hints": self.durable_block_slots.len(), "deferred_refetch_descriptors": self.deferred_refetches.len(), "missing_queued_bodies": missing_queued_bodies, "missing_repair_fronts": missing_repair_fronts, "incomplete_assemblers": self.assemblers.len(), "incomplete_markers": self.markers.len()}, "gossip_retained_transactions": self.gossip_log.len(), "candidate_banks": candidate_banks, "candidate_max_slot": candidate_max_slot, "candidate_transactions": candidate_transactions, "consensus_clock_ms": self.machine.clock(), "epoch_slots": self.public.slot_count, "execution_threads": self.public.execution_threads, "execution_backend": "parallel_native_batches", "candidate_storage": "immutable_snapshot_delta", "certified_commit": "promote_frozen_bank", "duplicate_execution_count": 0, "proposal_target_block_bytes": self.public.proposal_target_block_bytes.unwrap_or(self.public.target_block_bytes), "proposal_max_transactions": self.public.proposal_max_transactions.unwrap_or(self.public.max_transactions), "validation_max_block_bytes": self.public.target_block_bytes, "validation_max_transactions": self.public.max_transactions, "pipeline": pipeline, "transport": transport, "journal": journal, "persisted_accounts_cache": persisted_accounts_cache});
+        *self.status.write().unwrap() = json!({"experimental_pq": true, "started": wall_ms() >= self.public.start_unix_ms, "validator": self.local.to_string(), "slot": bank.slot(), "bank_hash": bank.hash().to_string(), "last_blockhash": bank.last_blockhash().to_string(), "state_root": encode_hex(&bank_state(&bank)), "transactions": bank.transaction_count(), "finalized_transactions": self.finalized_transactions, "submitted": self.submitted, "mempool": self.mempool.len(), "mempool_bytes": self.mempool.bytes, "local_ingress_queued": self.ingress.len(), "pending_local_ingress": usize::from(self.pending_local_ingress.is_some()), "local_ingress_held": self.pending_local_ingress.is_some(), "local_ingress_full_events": self.local_ingress_full_events, "local_ingress_retry_attempts": self.local_ingress_retry_attempts, "peer_ingress_full_events": self.peer_ingress_full_events, "invalid_packets": self.invalid_packets, "packet_rejections": self.packet_rejections.status(), "send_rejected": self.send_rejected, "send_queue_retries": self.send_rejected, "consensus_evidence": {"bytes": self.machine.pool().evidence_bytes(), "limit_bytes": agave_pq_crypto::consensus::MAX_EVIDENCE_BYTES}, "pending_evidence": pending_evidence, "pending_block_cursors": pending_blocks, "pending_parent_blocks": self.waiting_parents.len(), "repair": {"waiting_parent_bytes": self.waiting_parent_bytes, "parent_requests": self.parent_repairs.len(), "responses": self.repair_responses.len(), "pending_responses": self.repair_responses.values().filter(|response| response.requested).count(), "cache_bodies": self.outbound_witnesses.len(), "cache_bytes": self.outbound_witnesses.values().map(repair_witness_bytes).sum::<usize>(), "cache_limit_bytes": MAX_REPAIR_BYTES, "durable_lookup_hints": self.durable_block_slots.len(), "deferred_refetch_descriptors": self.deferred_refetches.len(), "frontier": self.repair_frontier_status(), "missing_queued_bodies": missing_queued_bodies, "missing_repair_fronts": missing_repair_fronts, "incomplete_assemblers": self.assemblers.len(), "incomplete_markers": self.markers.len()}, "gossip_retained_transactions": self.gossip_log.len(), "candidate_banks": candidate_banks, "candidate_max_slot": candidate_max_slot, "candidate_transactions": candidate_transactions, "consensus_clock_ms": self.machine.clock(), "epoch_slots": self.public.slot_count, "execution_threads": self.public.execution_threads, "entry_streaming": self.public.entry_streaming, "production_gate_open": self.production_gate.is_open(), "production_gate_configured": self.production_gate.configured(), "entry_block_time_ms": self.public.entry_block_time_ms, "entry_batch_coalesce_ms": self.public.entry_batch_coalesce_ms, "execution_backend": "parallel_native_batches", "candidate_storage": "immutable_snapshot_delta", "certified_commit": "promote_frozen_bank", "duplicate_execution_count": 0, "proposal_target_block_bytes": self.public.proposal_target_block_bytes.unwrap_or(self.public.target_block_bytes), "proposal_max_transactions": self.public.proposal_max_transactions.unwrap_or(self.public.max_transactions), "validation_max_block_bytes": self.public.target_block_bytes, "validation_max_transactions": self.public.max_transactions, "pipeline": pipeline, "transport": transport, "journal": journal, "persisted_accounts_cache": persisted_accounts_cache, "signature_work": signature_work});
     }
 }
 
@@ -6654,6 +7541,9 @@ pub fn genesis_role_registry_bytes(config: &ExperimentalPqConfig) -> Result<Vec<
 }
 
 fn decode_block(bytes: &[u8], maximum: usize) -> Result<Vec<VersionedTransaction>> {
+    if bytes.starts_with(b"AGVPQTX2") {
+        return decode_entry_batch(bytes, true, maximum);
+    }
     ensure!(
         bytes.len() <= MAX_BLOCK_BYTES && bytes.starts_with(b"AGVPQTX1"),
         "PQ block header"
@@ -6668,6 +7558,30 @@ fn decode_block(bytes: &[u8], maximum: usize) -> Result<Vec<VersionedTransaction
         .map(|_| decode_transaction(reader.bytes(MAX_TRANSACTION_BYTES)?))
         .collect::<Result<Vec<_>>>()?;
     ensure!(reader.at == bytes.len(), "PQ block trailing bytes");
+    Ok(transactions)
+}
+
+/// V2 erasure batches end only between complete canonical transaction records.
+/// The first carries the stream header; the terminal marker binds total extent.
+fn decode_entry_batch(
+    bytes: &[u8],
+    first: bool,
+    maximum: usize,
+) -> Result<Vec<VersionedTransaction>> {
+    ensure!(bytes.len() <= MAX_BLOCK_BYTES, "PQ entry stream bytes");
+    let mut reader = Reader { bytes, at: 0 };
+    if first {
+        ensure!(bytes.starts_with(b"AGVPQTX2"), "PQ entry stream header");
+        reader.at = 8;
+    }
+    let mut transactions = Vec::new();
+    while reader.at < bytes.len() {
+        ensure!(
+            transactions.len() < maximum && transactions.len() < MAX_BLOCK_TRANSACTIONS,
+            "PQ entry stream transaction count"
+        );
+        transactions.push(decode_transaction(reader.bytes(MAX_TRANSACTION_BYTES)?)?);
+    }
     Ok(transactions)
 }
 
@@ -6787,7 +7701,7 @@ mod tests {
         repair_fixture_with_signers_and_fee(slots, None)
     }
 
-    fn repair_fixture_with_signers_and_fee(
+    pub(super) fn repair_fixture_with_signers_and_fee(
         slots: u32,
         lamports_per_signature: Option<u64>,
     ) -> (tempfile::TempDir, PqNode, Vec<DurableConsensusSigner>) {
@@ -6954,8 +7868,13 @@ mod tests {
             peers: Vec::new(),
             start_unix_ms: wall_ms().saturating_sub(10_000),
             prewarm_seed_verifier: false,
+            entry_streaming: false,
+            entry_block_time_ms: default_entry_block_time_ms(),
+            entry_batch_coalesce_ms: default_entry_batch_coalesce_ms(),
+            production_start_gate_path: None,
         };
         let node = PqNode {
+            production_gate: production_gate::ProductionStartGate::new(None),
             public,
             local: ids[0],
             chain,
@@ -6994,15 +7913,18 @@ mod tests {
             pending: VecDeque::new(),
             production: None,
             pipeline: None,
+            entry_receiver: None,
             pending_finalizations: VecDeque::new(),
             speculative_ids: BTreeMap::new(),
             streaming: BTreeMap::new(),
             resume_intents: BTreeMap::new(),
+            entry_stream_slots: BTreeSet::new(),
             receiving_batch: false,
             received_evidence: None,
             completion_attempts: BTreeSet::new(),
             assemblers: BTreeMap::new(),
             candidate_timings: BTreeMap::new(),
+            slot_lifecycle: BTreeMap::new(),
             markers: BTreeMap::new(),
             blocks: BTreeMap::new(),
             block_slots: BTreeMap::from([(anchor.hash, anchor.slot)]),
@@ -7030,6 +7952,7 @@ mod tests {
             submitted: 0,
             finalized_transactions: 0,
             invalid_packets: 0,
+            packet_rejections: PacketRejections::default(),
             send_rejected: 0,
             last_retry: Instant::now(),
         };
@@ -7909,6 +8832,471 @@ mod tests {
         }
     }
 
+    #[test]
+    fn held_entry_terminal_chain_repairs_only_first_absent_parent_and_forgets_redundant_requests() {
+        let (_directory, mut node) = repair_fixture_with_slots(32);
+        node.public.entry_streaming = true;
+        node.pipeline = Some(PqPipeline::new().unwrap());
+        let absent = [0xee; 48];
+        let mut parent = absent;
+        let mut held = Vec::new();
+        for slot in 9u64..13 {
+            let candidate = hash_commitment(
+                b"agave-pq-entry-stream-v2",
+                &[
+                    &node.chain,
+                    &node.public.epoch.to_le_bytes(),
+                    &slot.to_le_bytes(),
+                    &parent,
+                ],
+            );
+            let payload = b"AGVPQTX2";
+            let batch = SignedBatch::build(
+                &node.chain,
+                &node.leader,
+                BatchContext {
+                    leader_epoch: node.public.epoch,
+                    slot,
+                    candidate,
+                    parent,
+                    batch_index: 0,
+                    previous: [0; 48],
+                },
+                payload,
+                1,
+                1,
+            )
+            .unwrap();
+            let marker = FinalMarker::build(
+                &node.chain,
+                &node.leader,
+                std::slice::from_ref(&batch),
+                payload,
+            )
+            .unwrap();
+            let hash = marker.block_commitment;
+            let witness = BlockWitness {
+                marker,
+                shreds: batch.shreds[..1].to_vec(),
+            };
+            // A body request can predate its authenticated arrival. Common
+            // request admission must clear it once the exact terminal is held.
+            node.request_repair_with_priority(hash, RepairPriority::default())
+                .unwrap();
+            assert!(node.parent_repairs.contains_key(&hash));
+            let peer = node.local;
+            receive_witness(&mut node, peer, &witness);
+            pump_pipeline_until(&mut node, |node| {
+                node.entry_receiver
+                    .as_ref()
+                    .is_some_and(|receiver| receiver.holds_authenticated_terminal(hash))
+            });
+            node.request_repair_with_priority(hash, RepairPriority::default())
+                .unwrap();
+            assert!(!node.parent_repairs.contains_key(&hash));
+            assert!(node.outbound.values().all(|queue| {
+                !queue.repairs.contains(&hash) && !queue.queued_repairs.contains(&hash)
+            }));
+            held.push(hash);
+            parent = hash;
+        }
+        let anchor = *node.machine.finalized_chain().last().unwrap();
+        let needed = node.needed_parent_repairs(anchor);
+        assert_eq!(needed.keys().copied().collect::<Vec<_>>(), vec![absent]);
+        assert!(held.iter().all(|hash| !needed.contains_key(hash)));
+        node.request_repair_with_priority(absent, needed[&absent])
+            .unwrap();
+        assert_eq!(node.parent_repairs.len(), 1);
+        assert!(node.parent_repairs.contains_key(&absent));
+        assert!(node.outbound.values().all(|queue| {
+            queue.repairs.iter().all(|hash| *hash == absent)
+                && queue.queued_repairs == BTreeSet::from([absent])
+        }));
+        let receiver = node.entry_receiver.as_ref().unwrap().diagnostics();
+        assert_eq!(receiver["open_streams"], 4);
+        assert_eq!(receiver["reserved_banks"], 0);
+        assert_eq!(receiver["worker_busy"], false);
+        assert_eq!(node.pipeline.as_ref().unwrap().executing.len(), 4);
+        assert_eq!(node.runtime.lock().unwrap().banks.len(), 1);
+    }
+
+    #[test]
+    fn deferred_refetch_chain_crosses_body_limit_without_redundant_descendant_requests() {
+        let (_directory, mut node, _) = repair_fixture_with_signers_and_fee(128, Some(5000));
+        let anchor = node.adopted_anchor().unwrap();
+        let root = node.bank_forks.read().unwrap().root_bank();
+        let root_state = bank_state(&root);
+        let recipient = Pubkey::new_from_array([0xa8; 32]);
+        let transaction = pipeline_transfer(&node, &root, 7);
+        let signature = transaction.signatures[0];
+        let first_payload = encode_block(&[bincode::serialize(&transaction).unwrap()]).unwrap();
+        let empty = encode_block(&[]).unwrap();
+        let mut parent = anchor.hash;
+        let mut chain = Vec::new();
+        for slot in 1..=72 {
+            let payload = if slot == 1 { &first_payload } else { &empty };
+            let body = repair_witness(&node, slot, parent, payload);
+            parent = body.marker.block_commitment;
+            chain.push(body);
+        }
+        // Real authenticated bodies arrive newest-first. Only32 full bodies
+        // fit; retain all39 discarded-body links, rather than rediscovering
+        // their parents each time a retained child asks for its known body.
+        for body in chain[1..].iter().rev() {
+            node.complete(body.clone()).unwrap();
+        }
+        assert_eq!(node.waiting_parents.len(), MAX_BUFFERED_CANDIDATES);
+        assert_eq!(node.deferred_refetches.len(), 39);
+        assert_eq!(node.runtime.lock().unwrap().banks.len(), 1);
+        assert_eq!(bank_state(&root), root_state);
+        assert_eq!(root.transaction_count(), 0);
+        let mut forged = chain[0].clone();
+        forged.shreds[0].payload[0] ^= 1;
+        let links = node.deferred_refetches.len();
+        assert!(node.complete(forged).is_err());
+        assert_eq!(node.deferred_refetches.len(), links);
+
+        node.public.entry_streaming = true;
+        node.pipeline = Some(PqPipeline::new().unwrap());
+        let mut held = Vec::new();
+        for slot in 73u64..77 {
+            let candidate = hash_commitment(
+                b"agave-pq-entry-stream-v2",
+                &[
+                    &node.chain,
+                    &node.public.epoch.to_le_bytes(),
+                    &slot.to_le_bytes(),
+                    &parent,
+                ],
+            );
+            let payload = b"AGVPQTX2";
+            let batch = SignedBatch::build(
+                &node.chain,
+                &node.leader,
+                BatchContext {
+                    leader_epoch: node.public.epoch,
+                    slot,
+                    candidate,
+                    parent,
+                    batch_index: 0,
+                    previous: [0; 48],
+                },
+                payload,
+                1,
+                1,
+            )
+            .unwrap();
+            let marker = FinalMarker::build(
+                &node.chain,
+                &node.leader,
+                std::slice::from_ref(&batch),
+                payload,
+            )
+            .unwrap();
+            let body = BlockWitness {
+                marker,
+                shreds: batch.shreds[..1].to_vec(),
+            };
+            let hash = body.marker.block_commitment;
+            let peer = node.local;
+            receive_witness(&mut node, peer, &body);
+            pump_pipeline_until(&mut node, |node| {
+                node.entry_receiver
+                    .as_ref()
+                    .is_some_and(|receiver| receiver.holds_authenticated_terminal(hash))
+            });
+            held.push(hash);
+            parent = hash;
+        }
+        let needed = node.needed_parent_repairs(anchor);
+        assert_eq!(
+            needed.keys().copied().collect::<Vec<_>>(),
+            vec![chain[0].marker.block_commitment]
+        );
+        assert!(held.iter().all(|hash| !needed.contains_key(hash)));
+        assert_eq!(
+            node.entry_receiver.as_ref().unwrap().diagnostics()["reserved_banks"],
+            0
+        );
+
+        // Emulate a body request queued before its descriptor was retained.
+        // The direct admission path must remove it from every peer queue.
+        let redundant = chain[50].marker.block_commitment;
+        node.parent_repairs
+            .insert(redundant, RepairRetry::default());
+        let mut frame = vec![5];
+        frame.extend_from_slice(&redundant);
+        node.broadcast(&frame);
+        assert!(
+            node.outbound
+                .values()
+                .all(|queue| queue.queued_repairs.contains(&redundant))
+        );
+        node.request_repair_with_priority(redundant, RepairPriority::default())
+            .unwrap();
+        assert!(!node.parent_repairs.contains_key(&redundant));
+        assert!(
+            node.outbound
+                .values()
+                .all(|queue| !queue.repairs.contains(&redundant)
+                    && !queue.queued_repairs.contains(&redundant))
+        );
+
+        // Only an authenticated native execution of the missing ancestor can
+        // make retained children executable. It does not promote the root.
+        node.complete(chain[0].clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let last_body = chain[32].marker.block_commitment;
+        while !node.runtime.lock().unwrap().banks.contains_key(&last_body) {
+            assert!(Instant::now() < deadline);
+            node.poll_pipeline().unwrap();
+            node.retry().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let first_bank =
+            node.runtime.lock().unwrap().banks[&chain[0].marker.block_commitment].clone();
+        assert_eq!(
+            first_bank.get_balance(&recipient),
+            root.get_balance(&recipient) + 7
+        );
+        assert_eq!(first_bank.transaction_count(), root.transaction_count() + 1);
+        let records =
+            node.runtime.lock().unwrap().archives[&chain[0].marker.block_commitment].clone();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0.signatures[0], signature);
+        assert_eq!(records[0].1.status, Ok(()));
+        assert!(records[0].1.fee > 0);
+        let next = chain[33].marker.block_commitment;
+        let needed = node.needed_parent_repairs(anchor);
+        assert_eq!(needed.keys().copied().collect::<Vec<_>>(), vec![next]);
+        node.request_repair_with_priority(next, needed[&next])
+            .unwrap();
+        assert!(node.parent_repairs.contains_key(&next));
+        assert!(
+            node.outbound
+                .values()
+                .all(|queue| queue.queued_repairs.contains(&next))
+        );
+        assert!(Arc::ptr_eq(
+            &root,
+            &node.bank_forks.read().unwrap().root_bank()
+        ));
+        assert_eq!(bank_state(&root), root_state);
+        let after = bank_state(&first_bank);
+        node.complete(chain[0].clone()).unwrap();
+        assert!(Arc::ptr_eq(
+            &first_bank,
+            &node.runtime.lock().unwrap().banks[&chain[0].marker.block_commitment]
+        ));
+        assert_eq!(bank_state(&first_bank), after);
+        assert_eq!(node.invalid_packets, 0);
+    }
+
+    #[test]
+    fn deferred_refetch_metadata_limit_and_frontier_status_are_independently_bounded() {
+        let (_directory, mut node) = repair_fixture();
+        assert_eq!(MAX_DEFERRED_REFETCHES, 4096);
+        assert!(std::mem::size_of::<DeferredRefetch>() <= 128);
+        // Count-only descriptor budget fixture. Authentication is covered by
+        // the long real-body chain; these links confer no execution authority.
+        for number in 0..MAX_DEFERRED_REFETCHES {
+            node.deferred_refetches.insert(
+                repair_oracle_hash(number as u64),
+                DeferredRefetch {
+                    slot: number as u64 + 10,
+                    parent: [0xbd; 48],
+                    candidate: repair_oracle_hash(number as u64 + 10_000),
+                    tier: RepairTier::Signed,
+                },
+            );
+        }
+        let mut marker = repair_witness(&node, 1, [0xbd; 48], &encode_block(&[]).unwrap()).marker;
+        marker.block_commitment = repair_oracle_hash(20_000);
+        marker.slot = 10_000;
+        node.remember_refetch(
+            &marker,
+            RepairPriority {
+                tier: RepairTier::Signed,
+                slot: marker.slot,
+            },
+        );
+        assert_eq!(node.deferred_refetches.len(), MAX_DEFERRED_REFETCHES);
+        assert!(
+            !node
+                .deferred_refetches
+                .contains_key(&marker.block_commitment)
+        );
+        marker.slot = 9;
+        let hash = marker.block_commitment;
+        let priority = RepairPriority {
+            tier: RepairTier::Weak,
+            slot: marker.slot,
+        };
+        node.request_repair_with_priority(hash, priority).unwrap();
+        assert!(node.parent_repairs.contains_key(&hash));
+        node.remember_refetch(&marker, priority);
+        assert_eq!(node.deferred_refetches.len(), MAX_DEFERRED_REFETCHES);
+        assert!(node.deferred_refetches.contains_key(&hash));
+        assert!(
+            !node
+                .deferred_refetches
+                .contains_key(&repair_oracle_hash(4095))
+        );
+        assert!(!node.parent_repairs.contains_key(&hash));
+        assert!(
+            node.outbound
+                .values()
+                .all(|queue| !queue.queued_repairs.contains(&hash))
+        );
+        let ordinary = repair_oracle_hash(30_000);
+        let certified = repair_oracle_hash(30_001);
+        node.request_repair_with_priority(
+            ordinary,
+            RepairPriority {
+                tier: RepairTier::Signed,
+                slot: 1,
+            },
+        )
+        .unwrap();
+        node.request_repair_with_priority(
+            certified,
+            RepairPriority {
+                tier: RepairTier::Certified,
+                slot: 20,
+            },
+        )
+        .unwrap();
+        let frontier = node.repair_frontier_status();
+        assert_eq!(frontier["oldest_requested"]["hash"], encode_hex(&certified));
+        assert_eq!(frontier["oldest_requested"]["priority_slot"], 20);
+        assert_eq!(frontier["oldest_requested"]["tier"], "certified");
+        assert!(frontier["oldest_waiting"].is_null());
+        assert_eq!(frontier["oldest_refetch"]["hash"], encode_hex(&hash));
+        assert_eq!(
+            frontier["oldest_refetch"]["parent"],
+            encode_hex(&marker.parent)
+        );
+        assert_eq!(frontier["oldest_refetch"]["slot"], 9);
+        assert_eq!(frontier["descriptor_limit"], 4096);
+        assert_eq!(frontier["body_limit"], 32);
+        assert_eq!(node.runtime.lock().unwrap().banks.len(), 1);
+        assert_eq!(node.invalid_packets, 0);
+    }
+
+    #[test]
+    fn deferred_refetch_compaction_matches_serial_oracle_with_linear_link_visits() {
+        fn serial(
+            actual: BlockRef,
+            reference: &DeferredRefetch,
+            references: &BTreeMap<Commitment, DeferredRefetch>,
+            waiting: &BTreeMap<Commitment, BlockWitness>,
+            slots: &BTreeMap<Commitment, u64>,
+        ) -> bool {
+            let mut slot = reference.slot;
+            let mut parent = reference.parent;
+            loop {
+                if slot <= actual.slot {
+                    return true;
+                }
+                if parent == actual.hash {
+                    return false;
+                }
+                let previous = waiting
+                    .get(&parent)
+                    .map(|body| (body.marker.slot, body.marker.parent))
+                    .or_else(|| references.get(&parent).map(|link| (link.slot, link.parent)));
+                let Some(parent_slot) = previous
+                    .map(|(slot, _)| slot)
+                    .or_else(|| slots.get(&parent).copied())
+                else {
+                    return false;
+                };
+                if parent_slot <= actual.slot || parent_slot >= slot {
+                    return true;
+                }
+                let Some((_, next)) = previous else {
+                    return false;
+                };
+                slot = parent_slot;
+                parent = next;
+            }
+        }
+        let (_directory, node) = repair_fixture();
+        let actual = BlockRef {
+            slot: 10,
+            hash: [0xaf; 48],
+        };
+        let mut references = BTreeMap::new();
+        let mut parent = actual.hash;
+        for number in 0..MAX_DEFERRED_REFETCHES {
+            let hash = repair_oracle_hash(number as u64);
+            references.insert(
+                hash,
+                DeferredRefetch {
+                    slot: number as u64 + 11,
+                    parent,
+                    candidate: hash,
+                    tier: RepairTier::Signed,
+                },
+            );
+            parent = hash;
+        }
+        let (stale, visited) =
+            stale_refetches(actual, &references, &BTreeMap::new(), &BTreeMap::new());
+        assert!(stale.is_empty());
+        assert_eq!(visited, MAX_DEFERRED_REFETCHES);
+        let mut waiting = BTreeMap::new();
+        let mut slots = BTreeMap::new();
+        // Deliberately overlapping synthetic metadata exercises waiting-body
+        // precedence. A cached outer descriptor cannot override that record.
+        let overlap = repair_oracle_hash(20);
+        let mut body = repair_witness(&node, 2, actual.hash, &encode_block(&[]).unwrap());
+        body.marker.block_commitment = overlap;
+        body.marker.slot = 30;
+        body.marker.parent = [0xb1; 48];
+        waiting.insert(overlap, body);
+        slots.insert([0xb1; 48], 10); // known obsolete ancestry
+        references.get_mut(&repair_oracle_hash(100)).unwrap().parent = [0xb2; 48]; // unknown
+        references.get_mut(&repair_oracle_hash(200)).unwrap().parent = repair_oracle_hash(201); // nondecreasing edge
+        references.get_mut(&repair_oracle_hash(300)).unwrap().slot = 10; // old own slot
+        references.get_mut(&repair_oracle_hash(400)).unwrap().parent = [0xb3; 48];
+        slots.insert([0xb3; 48], 410); // valid hint without an authenticated link
+        references.get_mut(&repair_oracle_hash(500)).unwrap().parent = actual.hash; // exact root wins
+        slots.insert(actual.hash, u64::MAX);
+        let expected = references
+            .iter()
+            .filter(|(_, link)| serial(actual, link, &references, &waiting, &slots))
+            .map(|(hash, _)| *hash)
+            .collect::<BTreeSet<_>>();
+        let (actual_stale, visited) = stale_refetches(actual, &references, &waiting, &slots);
+        assert_eq!(actual_stale, expected);
+        assert!(visited <= references.len() + waiting.len());
+        assert!(!actual_stale.contains(&repair_oracle_hash(20)));
+        assert!(actual_stale.contains(&repair_oracle_hash(21)));
+        assert!(!actual_stale.contains(&repair_oracle_hash(100)));
+        assert!(actual_stale.contains(&repair_oracle_hash(200)));
+        assert!(actual_stale.contains(&repair_oracle_hash(300)));
+        assert!(!actual_stale.contains(&repair_oracle_hash(400)));
+        assert!(!actual_stale.contains(&repair_oracle_hash(500)));
+    }
+
+    #[test]
+    fn consensus_evidence_status_reports_existing_pool_bytes_and_actual_limit() {
+        let (_directory, mut node) = repair_fixture();
+        let parent = node.machine.finalized_chain().last().unwrap().hash;
+        let witness = repair_witness(&node, 1, parent, b"evidence diagnostic");
+        weak_repair_certificate(&mut node, &witness);
+        let retained = node.machine.pool().evidence_bytes();
+        assert!(retained > 0);
+        node.update_status();
+        let status = node.status.read().unwrap();
+        assert_eq!(status["consensus_evidence"]["bytes"], retained);
+        assert_eq!(
+            status["consensus_evidence"]["limit_bytes"],
+            agave_pq_crypto::consensus::MAX_EVIDENCE_BYTES
+        );
+    }
+
     fn weak_repair_certificate(node: &mut PqNode, witness: &BlockWitness) {
         let evidence = node
             .signer
@@ -7982,6 +9370,830 @@ mod tests {
             &[&node.leader],
         )
         .unwrap()
+    }
+
+    fn entry_stream_test_job(
+        node: &PqNode,
+    ) -> (
+        ProducerJob,
+        Sender<pipeline::entry_stream::Entries>,
+        Receiver<pipeline::StreamBatch>,
+    ) {
+        let parent = node.bank_forks.read().unwrap().root_bank();
+        let production = Production {
+            first: 1,
+            next: 1,
+            parent: node.machine.finalized_chain().last().unwrap().hash,
+            due: u64::MAX,
+        };
+        let (sender, receiver) = bounded(2);
+        let (stream_sender, stream_receiver) = bounded(pipeline::MAX_STREAM_EVENTS);
+        let mut public = node.public.clone();
+        public.entry_streaming = true;
+        // Channel closure, not a timing assertion, closes these test streams.
+        public.entry_block_time_ms = 10_000;
+        public.entry_batch_coalesce_ms = 1;
+        (
+            ProducerJob {
+                production,
+                parent: parent.clone(),
+                rooted: parent.clone(),
+                slot_leader: *parent.leader(),
+                chain: node.chain,
+                public,
+                entries: Vec::new(),
+                executor: node.runtime.lock().unwrap().executor.clone(),
+                authentication_pool: node.authentication_pool.clone(),
+                leader: node.leader.clone(),
+                blockstore: node.blockstore.clone(),
+                stream_sender,
+                producer_parent_sender: bounded(1).0,
+                stop: Arc::new(AtomicBool::new(false)),
+                fixed_payload: None,
+                queued_at: Instant::now(),
+                prepared: None,
+                entry_receiver: Some(receiver),
+                intent_gate: None,
+                entry_chunk_gate: None,
+                entry_first_seal_gate: None,
+            },
+            sender,
+            stream_receiver,
+        )
+    }
+
+    fn entry_stream_test_entry(
+        node: &PqNode,
+        root: &Bank,
+        amount: u64,
+    ) -> (Commitment, Arc<MempoolEntry>) {
+        let transaction = pipeline_transfer(node, root, amount);
+        let raw = bincode::serialize(&transaction).unwrap();
+        let id = hash_commitment(b"agave-pq-transaction-wire-v1", &[&raw]);
+        (
+            id,
+            Arc::new(MempoolEntry {
+                intent: Some(
+                    solana_runtime::pq::transaction_intent_identity(&transaction, &node.chain)
+                        .unwrap(),
+                ),
+                transaction,
+                raw,
+            }),
+        )
+    }
+
+    #[test]
+    fn native_entry_codec_deadline_flushes_completed_prefix_while_next_native_chunk_is_blocked() {
+        let (_directory, node, _signers) = repair_fixture_with_signers_and_fee(32, Some(5000));
+        let root = node.bank_forks.read().unwrap().root_bank();
+        let before = root.transaction_count();
+        let (mut job, sender, streams) = entry_stream_test_job(&node);
+        job.public.entry_batch_coalesce_ms = 50;
+        let first = entry_stream_test_entry(&node, &root, 3);
+        let second = entry_stream_test_entry(&node, &root, 7);
+        let expected = [first.1.raw.clone(), second.1.raw.clone()];
+        let (entered, entering) = bounded(1);
+        let (release, released) = bounded(1);
+        job.entry_chunk_gate = Some(pipeline::ArchiveGate {
+            entered,
+            release: released,
+            fail: false,
+        });
+        let (completed, result) = bounded(1);
+        let worker = thread::spawn(move || {
+            completed
+                .send(pipeline::entry_stream::execute(job))
+                .unwrap();
+        });
+        sender.send(vec![first]).unwrap();
+        entering.recv_timeout(Duration::from_secs(10)).unwrap();
+        release.send(()).unwrap();
+        sender.send(vec![second]).unwrap();
+        entering.recv_timeout(Duration::from_secs(10)).unwrap();
+        // First native work has completed and the second is held BEFORE SVM.
+        // No byte/close trigger is possible: this prefix is one small entry,
+        // the feed is open, and production has a ten-second test budget.
+        // Its independent codec timer must produce DATA without releasing SVM.
+        let data = streams.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(data.frames.iter().all(|frame| frame[0] == 1));
+        let first_shred = AuthenticatedShred::decode(&data.frames[0][1..]).unwrap();
+        assert_eq!(first_shred.metadata.context.batch_index, 0);
+        assert_eq!(
+            first_shred.metadata.payload_bytes as usize,
+            8 + 4 + expected[0].len()
+        );
+        assert!(result.is_empty());
+        assert_eq!(root.transaction_count(), before);
+        assert!(
+            node.blockstore
+                .get_experimental_pq_block(1, [0; 48])
+                .unwrap()
+                .is_none()
+        );
+        release.send(()).unwrap();
+        drop(sender);
+        let output = result
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(output.archive.len(), 2);
+        assert_eq!(output.bank.transaction_count(), before + 2);
+        assert!(output.bank.is_frozen() && output.body_already_durable);
+        for (record, amount) in output.archive.iter().zip([3, 7]) {
+            assert!(record.1.status.is_ok());
+            assert_eq!(record.1.fee, 5000);
+            assert_eq!(
+                record.1.pre_balances[0] - record.1.post_balances[0],
+                5000 + amount
+            );
+        }
+        assert_eq!(
+            decode_block(output.verified.payload(), MAX_BLOCK_TRANSACTIONS)
+                .unwrap()
+                .iter()
+                .map(|tx| bincode::serialize(tx).unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            node.blockstore
+                .get_experimental_pq_block(1, output.witness.marker.block_commitment)
+                .unwrap()
+                .unwrap(),
+            output.witness.encode().unwrap()
+        );
+        let mut assembler = CandidateAssembler::new(
+            node.chain,
+            node.leader.public_key(),
+            node.public.epoch,
+            1,
+            output.witness.marker.candidate,
+            output.witness.marker.parent,
+        );
+        for shred in &output.witness.shreds {
+            assembler.insert(shred.clone()).unwrap();
+        }
+        assert_eq!(
+            assembler
+                .finish_verified(output.witness.marker.clone())
+                .unwrap()
+                .payload(),
+            output.verified.payload()
+        );
+    }
+
+    #[test]
+    fn native_entry_codec_size_flush_precedes_idle_deadline_and_respects_native_backpressure() {
+        let (_directory, node) = repair_fixture();
+        let root = node.bank_forks.read().unwrap().root_bank();
+        let (mut job, sender, streams) = entry_stream_test_job(&node);
+        job.public.entry_batch_coalesce_ms = 10_000;
+        let mut entries = Vec::new();
+        let mut bytes = 8usize;
+        while bytes <= 2 * pipeline::entry_stream::BATCH_BYTES + 32 * 1024 {
+            let entry = entry_stream_test_entry(&node, &root, entries.len() as u64 + 1);
+            bytes += entry.1.raw.len() + 4;
+            entries.push(entry);
+        }
+        let count = entries.len();
+        let (entered, entering) = bounded(1);
+        let (release, released) = bounded(1);
+        job.entry_chunk_gate = Some(pipeline::ArchiveGate {
+            entered,
+            release: released,
+            fail: false,
+        });
+        let (completed, result) = bounded(1);
+        let worker = thread::spawn(move || {
+            completed
+                .send(pipeline::entry_stream::execute(job))
+                .unwrap();
+        });
+        sender.send(entries).unwrap();
+        entering.recv_timeout(Duration::from_secs(10)).unwrap();
+        release.send(()).unwrap();
+        entering.recv_timeout(Duration::from_secs(10)).unwrap();
+        release.send(()).unwrap();
+        entering.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Two complete chunks cannot share a 128KiB batch. The third native
+        // chunk remains held and neither feed closure nor the 10s timer fired.
+        let data = streams.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(data.frames.iter().all(|frame| frame[0] == 1));
+        let shred = AuthenticatedShred::decode(&data.frames[0][1..]).unwrap();
+        assert!(shred.metadata.payload_bytes <= pipeline::entry_stream::BATCH_BYTES as u64);
+        assert!(result.is_empty());
+        release.send(()).unwrap();
+        drop(sender);
+        let output = result
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(output.archive.len(), count);
+        assert!((output.witness.marker.terminal_batch as usize) < pipeline::MAX_STREAM_EVENTS - 1);
+        assert!(output.body_already_durable);
+    }
+
+    #[test]
+    fn native_entry_codec_size_flush_acks_next_chunk_before_previous_sealing() {
+        let (_directory, node, _signers) = repair_fixture_with_signers_and_fee(32, Some(5000));
+        let root = node.bank_forks.read().unwrap().root_bank();
+        let before = root.transaction_count();
+        let (mut job, sender, streams) = entry_stream_test_job(&node);
+        job.public.entry_batch_coalesce_ms = 10_000;
+        let mut entries = Vec::new();
+        let mut bytes = 8usize;
+        while bytes <= 2 * pipeline::entry_stream::BATCH_BYTES + 32 * 1024 {
+            let entry = entry_stream_test_entry(&node, &root, entries.len() as u64 + 1);
+            bytes += entry.1.raw.len() + 4;
+            entries.push(entry);
+        }
+        let expected = entries
+            .iter()
+            .map(|(_, entry)| entry.raw.clone())
+            .collect::<Vec<_>>();
+        let (entered, entering) = bounded(1);
+        let (release, released) = bounded(1);
+        job.entry_chunk_gate = Some(pipeline::ArchiveGate {
+            entered,
+            release: released,
+            fail: false,
+        });
+        let (seal_entered, sealing) = bounded(1);
+        let (seal_release, seal_released) = bounded(1);
+        job.entry_first_seal_gate = Some(pipeline::ArchiveGate {
+            entered: seal_entered,
+            release: seal_released,
+            fail: false,
+        });
+        let (completed, result) = bounded(1);
+        let worker = thread::spawn(move || {
+            completed
+                .send(pipeline::entry_stream::execute(job))
+                .unwrap();
+        });
+        sender.send(entries).unwrap();
+        entering.recv_timeout(Duration::from_secs(10)).unwrap();
+        release.send(()).unwrap();
+        entering.recv_timeout(Duration::from_secs(10)).unwrap();
+        release.send(()).unwrap();
+        // Chunk 2 cannot fit with the near-full first chunk. Hold the codec
+        // before any first-batch RS/signing/queue work: chunk 3 must already
+        // have its credit and reach the real native execution barrier.
+        sealing.recv_timeout(Duration::from_secs(10)).unwrap();
+        let next_native_entered = entering.recv_timeout(Duration::from_secs(2));
+        assert!(streams.is_empty());
+        assert!(result.is_empty());
+        assert_eq!(root.transaction_count(), before);
+        assert!(
+            node.blockstore
+                .get_experimental_pq_block(1, [0; 48])
+                .unwrap()
+                .is_none()
+        );
+        // Release and join even with the old ordering, so the regression fails
+        // on the overlap assertion rather than leaving blocked test threads.
+        seal_release.send(()).unwrap();
+        if next_native_entered.is_err() {
+            entering.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        release.send(()).unwrap();
+        drop(sender);
+        let output = result
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
+        assert!(
+            next_native_entered.is_ok(),
+            "next native chunk waited for old sealing"
+        );
+        assert_eq!(output.archive.len(), expected.len());
+        assert_eq!(
+            output.bank.transaction_count(),
+            before + expected.len() as u64
+        );
+        assert!(output.bank.is_frozen() && output.body_already_durable);
+        assert!(
+            output
+                .archive
+                .iter()
+                .all(|record| record.1.status.is_ok() && record.1.fee == 5000)
+        );
+        assert_eq!(
+            decode_block(output.verified.payload(), MAX_BLOCK_TRANSACTIONS)
+                .unwrap()
+                .iter()
+                .map(|tx| bincode::serialize(tx).unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            node.blockstore
+                .get_experimental_pq_block(1, output.witness.marker.block_commitment)
+                .unwrap()
+                .unwrap(),
+            output.witness.encode().unwrap()
+        );
+        let mut assembler = CandidateAssembler::new(
+            node.chain,
+            node.leader.public_key(),
+            node.public.epoch,
+            1,
+            output.witness.marker.candidate,
+            output.witness.marker.parent,
+        );
+        for shred in &output.witness.shreds {
+            assembler.insert(shred.clone()).unwrap();
+        }
+        assert_eq!(
+            assembler
+                .finish_verified(output.witness.marker.clone())
+                .unwrap()
+                .payload(),
+            output.verified.payload()
+        );
+    }
+
+    #[test]
+    fn native_entry_stream_executes_late_entries_after_authenticated_data_and_persists_terminal() {
+        let (_directory, node, _signers) = repair_fixture_with_signers_and_fee(32, Some(5000));
+        let root = node.bank_forks.read().unwrap().root_bank();
+        let recipient = Pubkey::new_from_array([0xa8; 32]);
+        let balance_before = root.get_balance(&recipient);
+        let (job, sender, streams) = entry_stream_test_job(&node);
+        let first = entry_stream_test_entry(&node, &root, 3);
+        let second = entry_stream_test_entry(&node, &root, 7);
+        let expected = [first.1.raw.clone(), second.1.raw.clone()];
+        let before = root.transaction_count();
+        let (completed, result) = bounded(1);
+        let worker = thread::spawn(move || {
+            completed
+                .send(pipeline::entry_stream::execute(job))
+                .unwrap()
+        });
+        sender.send(vec![first]).unwrap();
+        let data = streams.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(data.frames.iter().all(|frame| frame[0] == 1));
+        assert!(
+            result.is_empty(),
+            "DATA must precede the later entry and final block"
+        );
+        assert_eq!(
+            root.transaction_count(),
+            before,
+            "private native writes must not reach the root"
+        );
+        assert!(
+            node.blockstore
+                .get_experimental_pq_block(1, [0; 48])
+                .unwrap()
+                .is_none()
+        );
+        sender.send(vec![second]).unwrap();
+        drop(sender);
+        let output = result
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(output.archive.len(), 2);
+        for (record, amount) in output.archive.iter().zip([3, 7]) {
+            assert!(record.1.status.is_ok());
+            assert_eq!(record.1.fee, 5000);
+            assert_eq!(
+                record.1.pre_balances[0] - record.1.post_balances[0],
+                5000 + amount
+            );
+        }
+        assert_eq!(output.bank.get_balance(&recipient), balance_before + 10);
+        assert_eq!(output.bank.transaction_count(), before + 2);
+        assert!(output.bank.is_frozen());
+        assert_eq!(root.transaction_count(), before);
+        let decoded = decode_block(output.verified.payload(), MAX_BLOCK_TRANSACTIONS).unwrap();
+        assert_eq!(
+            decoded
+                .iter()
+                .map(|tx| bincode::serialize(tx).unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let durable = node
+            .blockstore
+            .get_experimental_pq_block(1, output.witness.marker.block_commitment)
+            .unwrap()
+            .unwrap();
+        assert_eq!(durable, output.witness.encode().unwrap());
+        assert!(output.body_already_durable);
+        let mut frames = data.frames.len();
+        let mut terminal_seen = false;
+        while let Ok(batch) = streams.try_recv() {
+            frames += batch.frames.len();
+            if batch.frames[0][0] == 2 {
+                terminal_seen = true;
+                assert_eq!(
+                    node.blockstore
+                        .get_experimental_pq_block(1, [0; 48])
+                        .unwrap()
+                        .unwrap(),
+                    durable
+                );
+            } else {
+                assert!(!terminal_seen);
+            }
+        }
+        assert!(terminal_seen && frames <= pipeline::MAX_STREAM_FRAMES);
+        let mut assembler = CandidateAssembler::new(
+            node.chain,
+            node.leader.public_key(),
+            node.public.epoch,
+            1,
+            output.witness.marker.candidate,
+            output.witness.marker.parent,
+        );
+        for shred in &output.witness.shreds {
+            assembler.insert(shred.clone()).unwrap();
+        }
+        let recovered = assembler
+            .finish_verified(output.witness.marker.clone())
+            .unwrap();
+        assert_eq!(recovered.payload(), output.verified.payload());
+    }
+
+    #[test]
+    fn native_entry_stream_partial_claim_is_burned_without_terminal_or_reseal() {
+        let (_directory, mut node) = repair_fixture();
+        let root = node.bank_forks.read().unwrap().root_bank();
+        let (job, sender, streams) = entry_stream_test_job(&node);
+        let production = job.production;
+        let stop = job.stop.clone();
+        let (completed, result) = bounded(1);
+        let worker = thread::spawn(move || {
+            completed
+                .send(pipeline::entry_stream::execute(job))
+                .unwrap()
+        });
+        sender
+            .send(vec![entry_stream_test_entry(&node, &root, 11)])
+            .unwrap();
+        assert_eq!(
+            streams
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .frames[0][0],
+            1
+        );
+        stop.store(true, Ordering::Release);
+        drop(sender);
+        assert!(
+            result
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .is_err()
+        );
+        worker.join().unwrap();
+        assert!(streams.try_iter().all(|batch| batch.frames[0][0] != 2));
+        assert!(
+            node.blockstore
+                .get_experimental_pq_block(1, [0; 48])
+                .unwrap()
+                .is_none()
+        );
+        let records = node
+            .blockstore
+            .get_experimental_pq_entry_streams(1, 16)
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].complete.is_none());
+        assert!(
+            node.blockstore
+                .begin_experimental_pq_entry_stream(&records[0].begin)
+                .is_err()
+        );
+        node.entry_stream_slots.insert(1);
+        node.production = Some(production);
+        node.pipeline = Some(PqPipeline::new().unwrap());
+        node.public.entry_streaming = true;
+        node.produce().unwrap();
+        assert!(node.production.is_none());
+        assert!(!node.pipeline.as_ref().unwrap().producer.busy);
+        assert!(node.production_parent(1).is_none());
+        assert_eq!(root.transaction_count(), 0);
+    }
+
+    #[test]
+    fn native_entry_stream_bypasses_whole_snapshot_unsigned_gate_and_legacy_due() {
+        let (_directory, mut node) = repair_fixture();
+        node.public.entry_streaming = true;
+        node.pipeline = Some(PqPipeline::new().unwrap());
+        let (entered, entering) = bounded(1);
+        let (release, released) = bounded(1);
+        node.pipeline.as_mut().unwrap().producer_intent_gate = Some(pipeline::ArchiveGate {
+            entered,
+            release: released,
+            fail: false,
+        });
+        node.production = Some(Production {
+            first: 1,
+            next: 1,
+            parent: node.machine.finalized_chain().last().unwrap().hash,
+            due: u64::MAX,
+        });
+        let snapshots = PROPOSAL_SNAPSHOT_CALLS.with(|calls| calls.get());
+        node.prepare_next_leader().unwrap();
+        node.prepare_same_leader().unwrap();
+        node.produce().unwrap();
+        entering.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(node.pipeline.as_ref().unwrap().producer.busy);
+        assert!(!node.pipeline.as_ref().unwrap().unsigned_preparation.busy);
+        assert_eq!(PROPOSAL_SNAPSHOT_CALLS.with(|calls| calls.get()), snapshots);
+        assert!(node.entry_stream_slots.contains(&1));
+        release.send(()).unwrap();
+        pump_pipeline_until(&mut node, |node| node.proposed.contains_key(&1));
+        assert!(
+            node.production
+                .is_some_and(|production| production.next == 2 && production.due <= node.now())
+        );
+    }
+
+    #[test]
+    fn native_entry_production_gate_prevents_claim_then_opens_without_reclosing() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let (directory, mut node) = repair_fixture();
+        node.public.entry_streaming = true;
+        node.public.entry_block_time_ms = 10;
+        node.public.entry_batch_coalesce_ms = 1;
+        let path = directory.path().join("production-ready");
+        node.public.production_start_gate_path = Some(path.clone());
+        node.production_gate = production_gate::ProductionStartGate::new(Some(path.clone()));
+        node.pipeline = Some(PqPipeline::new().unwrap());
+        node.production = Some(Production {
+            first: 1,
+            next: 1,
+            parent: node.machine.finalized_chain().last().unwrap().hash,
+            due: u64::MAX,
+        });
+        node.prepare_next_leader().unwrap();
+        node.prepare_same_leader().unwrap();
+        node.produce().unwrap();
+        assert!(!node.pipeline.as_ref().unwrap().producer.busy);
+        assert!(!node.pipeline.as_ref().unwrap().unsigned_preparation.busy);
+        assert!(node.entry_stream_slots.is_empty());
+        assert!(
+            node.blockstore
+                .get_experimental_pq_entry_streams(1, 4)
+                .unwrap()
+                .is_empty()
+        );
+        fs::write(&path, production_gate::MARKER).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        thread::sleep(Duration::from_millis(310));
+        node.produce().unwrap();
+        assert!(node.pipeline.as_ref().unwrap().producer.busy);
+        assert!(node.entry_stream_slots.contains(&1));
+        pump_pipeline_until(&mut node, |node| node.proposed.contains_key(&1));
+        fs::remove_file(path).unwrap();
+        node.produce().unwrap();
+        assert!(node.entry_stream_slots.contains(&2));
+        assert!(node.production_gate.is_open());
+    }
+
+    #[test]
+    fn native_entry_stream_codec_preserves_legacy_and_rejects_partial_or_noncanonical_records() {
+        let (_directory, node) = repair_fixture();
+        let root = node.bank_forks.read().unwrap().root_bank();
+        let wire = bincode::serialize(&pipeline_transfer(&node, &root, 1)).unwrap();
+        let legacy = encode_block(std::slice::from_ref(&wire)).unwrap();
+        let mut streaming = b"AGVPQTX2".to_vec();
+        put_bytes(&mut streaming, &wire).unwrap();
+        assert_eq!(
+            decode_block(&legacy, 1).unwrap(),
+            decode_block(&streaming, 1).unwrap()
+        );
+        assert!(decode_block(&streaming, 0).is_err());
+        assert!(decode_block(&streaming[..streaming.len() - 1], 1).is_err());
+        let mut bad = streaming.clone();
+        bad.extend_from_slice(&[0, 0]);
+        assert!(decode_block(&bad, 2).is_err());
+        let mut oversized = b"AGVPQTX2".to_vec();
+        oversized.extend_from_slice(&((MAX_TRANSACTION_BYTES + 1) as u32).to_le_bytes());
+        assert!(decode_block(&oversized, 1).is_err());
+        let mut noncanonical = wire;
+        noncanonical.push(0);
+        let mut invalid = b"AGVPQTX2".to_vec();
+        put_bytes(&mut invalid, &noncanonical).unwrap();
+        assert!(decode_block(&invalid, 1).is_err());
+    }
+
+    #[test]
+    fn native_entry_stream_partial_batches_obey_existing_event_and_frame_bounds() {
+        let (_directory, node) = repair_fixture();
+        let root = node.bank_forks.read().unwrap().root_bank();
+        let (mut job, sender, streams) = entry_stream_test_job(&node);
+        let (entered, entering) = bounded(1);
+        let (release, released) = bounded(1);
+        job.entry_chunk_gate = Some(pipeline::ArchiveGate {
+            entered,
+            release: released,
+            fail: false,
+        });
+        let beyond_credit =
+            entry_stream_test_entry(&node, &root, pipeline::MAX_STREAM_EVENTS as u64);
+        let beyond_credit_id = beyond_credit.0;
+        let (completed, result) = bounded(1);
+        let worker = thread::spawn(move || {
+            completed
+                .send(pipeline::entry_stream::execute(job))
+                .unwrap()
+        });
+        let mut frames = 0;
+        // Waiting for actual DATA forces sixty-four separate short batches,
+        // rather than relying on thread scheduling or a wall-time assertion.
+        for amount in 1..pipeline::MAX_STREAM_EVENTS as u64 {
+            sender
+                .send(vec![entry_stream_test_entry(&node, &root, amount)])
+                .unwrap();
+            entering.recv_timeout(Duration::from_secs(10)).unwrap();
+            if amount == pipeline::MAX_STREAM_EVENTS as u64 - 1 {
+                // This next feed is genuinely queued before the last credited
+                // chunk completes. A false codec ACK must stop BEFORE its SVM
+                // execution, rather than aborting already-executed extra work.
+                sender.send(vec![beyond_credit.clone()]).unwrap();
+            }
+            release.send(()).unwrap();
+            let batch = streams.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(batch.frames.iter().all(|frame| frame[0] == 1));
+            frames += batch.frames.len();
+        }
+        drop(sender);
+        let output = result
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
+        let terminal = streams.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(terminal.frames.len(), 1);
+        assert_eq!(terminal.frames[0][0], 2);
+        assert!(streams.is_empty());
+        assert_eq!(output.archive.len(), pipeline::MAX_STREAM_EVENTS - 1);
+        assert_eq!(
+            output.bank.transaction_count(),
+            root.transaction_count() + (pipeline::MAX_STREAM_EVENTS - 1) as u64
+        );
+        assert!(!output.selected_ids.contains(&beyond_credit_id));
+        assert_eq!(
+            output.witness.marker.terminal_batch as usize + 1,
+            pipeline::MAX_STREAM_EVENTS - 1
+        );
+        assert!(frames < pipeline::MAX_STREAM_FRAMES);
+        assert!(output.verified.payload().len() <= MAX_BLOCK_BYTES);
+    }
+
+    #[test]
+    fn native_entry_stream_lifecycle_offsets_follow_real_order_and_exact_parent() {
+        use crate::experimental_pq_metrics::Context;
+        let (_directory, mut node) = repair_fixture();
+        let parent = [0x17; 48];
+        let candidate = [0x18; 48];
+        let context = Context {
+            slot: 1,
+            parent: Some(parent),
+            candidate: Some(candidate),
+            block: None,
+            role: "receiver",
+        };
+        node.record_slot_lifecycle(context, "first_shred");
+        let key = (1, parent, Some(candidate));
+        let origin = node.slot_lifecycle[&key].origin;
+        assert!(node.slot_lifecycle[&key].offsets.first_shred.is_some());
+        assert!(node.slot_lifecycle[&key].offsets.parent_ready.is_none());
+        node.record_slot_lifecycle(
+            Context {
+                candidate: None,
+                parent: Some([0x19; 48]),
+                ..context
+            },
+            "parent_ready",
+        );
+        assert!(node.slot_lifecycle[&key].offsets.parent_ready.is_none());
+        node.record_slot_lifecycle(
+            Context {
+                candidate: None,
+                ..context
+            },
+            "parent_ready",
+        );
+        assert_eq!(node.slot_lifecycle[&key].origin, origin);
+        assert!(node.slot_lifecycle[&key].offsets.parent_ready.is_some());
+        assert!(node.slot_lifecycle[&key].offsets.vote_notarize.is_none());
+        assert!(node.slot_lifecycle[&key].offsets.finalized.is_none());
+        node.record_slot_lifecycle(context, "vote_notarize_released");
+        node.record_slot_lifecycle(context, "finalized");
+        assert!(node.slot_lifecycle[&key].offsets.vote_notarize.is_some());
+        assert!(node.slot_lifecycle[&key].offsets.finalized.is_some());
+        let early = Context {
+            slot: 2,
+            candidate: None,
+            ..context
+        };
+        node.record_slot_lifecycle(early, "parent_ready");
+        let early_origin = node.slot_lifecycle[&(2, parent, None)].origin;
+        node.record_slot_lifecycle(
+            Context {
+                candidate: Some(candidate),
+                ..early
+            },
+            "first_shred",
+        );
+        assert_eq!(
+            node.slot_lifecycle[&(2, parent, Some(candidate))].origin,
+            early_origin
+        );
+        assert!(
+            node.slot_lifecycle[&(2, parent, Some(candidate))]
+                .offsets
+                .parent_ready
+                .is_some()
+        );
+        for slot in 3..(MAX_NATIVE_CANDIDATE_BANKS as u64 + 10) {
+            node.record_slot_lifecycle(Context { slot, ..context }, "first_shred");
+        }
+        assert_eq!(node.slot_lifecycle.len(), MAX_NATIVE_CANDIDATE_BANKS);
+        assert!(!node.slot_lifecycle.contains_key(&key));
+    }
+
+    #[test]
+    fn native_entry_stream_prefetches_bounded_pool_prefix_and_streams_inside_one_feed() {
+        let (_directory, mut node) = repair_fixture();
+        let root = node.bank_forks.read().unwrap().root_bank();
+        let before = root.transaction_count();
+        let mut offered_bytes = 8;
+        let mut count = 0;
+        while offered_bytes <= pipeline::entry_stream::BATCH_BYTES + 32 * 1024 {
+            count += 1;
+            let (_, entry) = entry_stream_test_entry(&node, &root, count);
+            offered_bytes += entry.raw.len() + 4;
+            node.admit(entry.raw.clone(), true).unwrap();
+        }
+        let (mut job, sender, streams) = entry_stream_test_job(&node);
+        node.pipeline = Some(PqPipeline::new().unwrap());
+        node.pipeline.as_mut().unwrap().entry_feed = Some(pipeline::entry_stream::EntryFeed::new(
+            job.production,
+            root.clone(),
+            sender.clone(),
+        ));
+        let snapshots = PROPOSAL_SNAPSHOT_CALLS.with(|calls| calls.get());
+        node.feed_entry_stream().unwrap();
+        let queued = job.entry_receiver.as_ref().unwrap().try_recv().unwrap();
+        assert_eq!(queued.len(), count as usize);
+        let bytes = queued
+            .iter()
+            .map(|(_, entry)| entry.len() + 4)
+            .sum::<usize>();
+        assert!(bytes > pipeline::entry_stream::BATCH_BYTES);
+        assert!(bytes + 8 <= node.public.target_block_bytes);
+        assert!(queued.len() <= node.public.max_transactions);
+        assert_eq!(PROPOSAL_SNAPSHOT_CALLS.with(|calls| calls.get()), snapshots);
+        // All remaining proposal credits, not each128KiB codec chunk, are
+        // prefetched once. An owner WAL wait cannot starve this admitted prefix.
+        sender.send(queued).unwrap();
+        node.feed_entry_stream().unwrap();
+        assert_eq!(job.entry_receiver.as_ref().unwrap().len(), 1);
+        node.pipeline.as_mut().unwrap().entry_feed = None;
+        let (entered, entering) = bounded(1);
+        let (release, released) = bounded(1);
+        job.entry_chunk_gate = Some(pipeline::ArchiveGate {
+            entered,
+            release: released,
+            fail: false,
+        });
+        let (completed, result) = bounded(1);
+        let worker = thread::spawn(move || {
+            completed
+                .send(pipeline::entry_stream::execute(job))
+                .unwrap()
+        });
+        drop(sender);
+        entering.recv_timeout(Duration::from_secs(10)).unwrap();
+        release.send(()).unwrap();
+        entering.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The same queued feed is still executing on its original native Bank:
+        // codec/DATA makes progress while the next native chunk is held.
+        let first_data = streams.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(first_data.frames.iter().all(|frame| frame[0] == 1));
+        assert!(result.is_empty());
+        assert_eq!(root.transaction_count(), before);
+        release.send(()).unwrap();
+        let output = result
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(output.archive.len(), count as usize);
+        assert_eq!(output.bank.transaction_count(), before + count);
+        assert!(output.body_already_durable);
     }
 
     fn pipeline_lock_limit_transfer(node: &PqNode, root: &Bank) -> VersionedTransaction {
@@ -8166,6 +10378,48 @@ mod tests {
     }
 
     #[test]
+    fn packet_rejection_diagnostics_bound_untrusted_messages_and_variants() {
+        let mut totals = PacketRejections::default();
+        // Untrusted text cannot grow the key space or produce one log per input.
+        for index in 0..10_000 {
+            totals.record("frame", &anyhow!("distinct untrusted reason {index}"));
+        }
+        assert_eq!(totals.by_stage_and_reason.len(), 1);
+        assert_eq!(totals.logged_samples, 2);
+        for stage in [
+            "frame",
+            "completed_frame_batch",
+            "local_ingress",
+            "peer_candidate",
+            "reconstruction",
+            "native_candidate",
+            "deferred_candidate",
+            "entry_prefix",
+        ] {
+            for error in [
+                NetworkError::Bounds,
+                NetworkError::Encoding,
+                NetworkError::Signature,
+                NetworkError::MerkleProof,
+                NetworkError::Context,
+                NetworkError::Equivocation,
+                NetworkError::Incomplete,
+                NetworkError::Erasure,
+                NetworkError::Extent,
+            ] {
+                totals.record(stage, &anyhow::Error::new(error).context("outer context"));
+            }
+        }
+        assert_eq!(
+            totals.by_stage_and_reason.len(),
+            PacketRejections::MAX_REASONS + 1
+        );
+        assert!(totals.by_stage_and_reason.contains_key("overflow"));
+        assert_eq!(totals.logged_samples, PacketRejections::MAX_LOG_SAMPLES);
+        assert_eq!(totals.by_stage_and_reason.values().sum::<u64>(), 10_072);
+    }
+
+    #[test]
     fn native_pipeline_prepared_ingress_binds_full_wire_and_orders_errors_under_pressure() {
         let (_directory, mut node) = repair_fixture();
         let root = node.bank_forks.read().unwrap().root_bank();
@@ -8218,6 +10472,19 @@ mod tests {
                 .is_some()
         );
         assert_eq!(node.invalid_packets, 2);
+        assert_eq!(
+            node.packet_rejections
+                .by_stage_and_reason
+                .values()
+                .sum::<u64>(),
+            2
+        );
+        assert!(
+            node.packet_rejections
+                .by_stage_and_reason
+                .keys()
+                .all(|key| key.starts_with("frame:"))
+        );
         assert_eq!(node.submitted, 2);
         assert_eq!(root.get_balance(&node.local), 1_000_000_000);
     }
@@ -13995,7 +16262,7 @@ mod tests {
             assert!(node.waiting_parents.len() <= MAX_BUFFERED_CANDIDATES);
             assert!(node.waiting_parent_bytes <= MAX_REPAIR_BYTES);
             assert!(node.parent_repairs.len() <= MAX_PARENT_REPAIRS);
-            assert!(node.deferred_refetches.len() <= MAX_BUFFERED_CANDIDATES);
+            assert!(node.deferred_refetches.len() <= MAX_DEFERRED_REFETCHES);
         }
         assert_eq!(node.runtime.lock().unwrap().banks.len(), 1);
         assert_eq!(bank_state(&root), root_state);
@@ -14539,6 +16806,616 @@ mod tests {
         ));
         assert_eq!(node.invalid_packets, 0);
         assert_eq!(node.bank_forks.read().unwrap().root(), anchor.slot);
+    }
+
+    fn receive_external_consensus_message(
+        node: &mut PqNode,
+        signer: &mut DurableConsensusSigner,
+        message: agave_pq_crypto::consensus::ConsensusMessage,
+    ) {
+        let mut frame = vec![3];
+        frame.extend(signer.sign(message).unwrap().encode().unwrap());
+        let peer = *node.outbound.keys().next().unwrap();
+        node.receive(peer, &frame).unwrap();
+    }
+
+    #[test]
+    fn local_evidence_pressure_defers_ax_but_allows_native_root_compaction_and_exact_retry() {
+        use agave_pq_crypto::consensus::MAX_EVIDENCE_BYTES;
+        struct ResetReservation(usize);
+        impl Drop for ResetReservation {
+            fn drop(&mut self) {
+                LOCAL_EVIDENCE_RESERVATION.with(|bytes| bytes.set(self.0));
+            }
+        }
+        let (directory, mut node, mut signers) = repair_fixture_with_signers(32);
+        // Hold this fixture's logical clock at its initial zero while real
+        // Bank/Ax/fsync work builds history. Timeout behavior has separate tests.
+        node.public.start_unix_ms = u64::MAX;
+        let payload = encode_block(&[]).unwrap();
+        let mut actual_executions = BTreeMap::new();
+        for slot in 1..=25 {
+            let parent = node.adopted_anchor().unwrap().hash;
+            let witness = repair_witness(&node, slot, parent, &payload);
+            let hash = witness.marker.block_commitment;
+            node.complete(witness).unwrap();
+            {
+                let runtime = node.runtime.lock().unwrap();
+                actual_executions.insert(
+                    (slot, hash),
+                    (
+                        parent,
+                        ExecutionState {
+                            parent_state_root: runtime.states[&parent],
+                            state_root: runtime.states[&hash],
+                        },
+                    ),
+                );
+            }
+            if slot == 25 {
+                break;
+            }
+            node.drive().unwrap();
+            // Fast finality alone does not authorize the following leader
+            // window: ParentReady also needs a strong notar certificate.
+            // Supply genuine approvals rather than inventing readiness.
+            for kind in [MessageKind::NotarVote, MessageKind::NotarApproval] {
+                for signer in &mut signers {
+                    receive_external_consensus_message(
+                        &mut node,
+                        signer,
+                        ConsensusMessage {
+                            epoch: 7,
+                            slot,
+                            kind,
+                            block: Some(hash),
+                        },
+                    );
+                }
+            }
+            node.drive().unwrap();
+            node.compact().unwrap();
+            assert_eq!(node.bank_forks.read().unwrap().root(), slot);
+        }
+        let intent = node
+            .pending
+            .iter()
+            .find_map(|action| match action {
+                Action::Broadcast(message)
+                    if message.slot == 25 && message.kind == MessageKind::NotarVote =>
+                {
+                    Some(message.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let before_bytes = node.machine.pool().evidence_bytes();
+        assert!(before_bytes > MAX_SIGNED_EVIDENCE_WIRE_BYTES);
+        // More restrictive reservation only: the real pool/certificate inputs
+        // are unchanged. This does not simulate 64 MiB of adversarial traffic.
+        let reservation = MAX_EVIDENCE_BYTES - before_bytes + 1;
+        let _reset =
+            ResetReservation(LOCAL_EVIDENCE_RESERVATION.with(|bytes| bytes.replace(reservation)));
+        assert!(
+            !node
+                .machine
+                .pool()
+                .can_retain_local_message(node.local.to_bytes(), &intent, reservation)
+                .unwrap()
+        );
+        let ax_before = std::fs::read(directory.path().join("ax")).unwrap();
+        let journal_before = node.blockstore.get_experimental_pq_checkpoint().unwrap();
+        let repair = repair_oracle_hash(9000);
+        node.pending.push_back(Action::Repair {
+            slot: Some(25),
+            block: repair,
+        });
+        node.drive().unwrap();
+        assert!(node.parent_repairs.contains_key(&repair));
+        assert_eq!(
+            node.pending.front(),
+            Some(&Action::Broadcast(intent.clone()))
+        );
+        assert_eq!(
+            std::fs::read(directory.path().join("ax")).unwrap(),
+            ax_before
+        );
+        assert_eq!(
+            node.blockstore.get_experimental_pq_checkpoint().unwrap(),
+            journal_before
+        );
+        assert!(matches!(
+            node.signer.reconcile_intent(&intent).unwrap(),
+            IntentReconciliation::Available { .. }
+        ));
+        // Three external notar votes plus their final votes form a genuine
+        // slow finalization without requiring this deferred local release.
+        let hash = intent.block.unwrap();
+        for kind in [MessageKind::NotarVote, MessageKind::FinalVote] {
+            for signer in &mut signers {
+                receive_external_consensus_message(
+                    &mut node,
+                    signer,
+                    ConsensusMessage {
+                        epoch: 7,
+                        slot: 25,
+                        kind,
+                        block: (kind == MessageKind::NotarVote).then_some(hash),
+                    },
+                );
+            }
+        }
+        let expected_fifo = node
+            .pending
+            .iter()
+            .filter_map(|action| match action {
+                Action::Broadcast(message) => Some(message.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        node.drive().unwrap();
+        assert_eq!(node.bank_forks.read().unwrap().root(), 25);
+        assert_eq!(
+            std::fs::read(directory.path().join("ax")).unwrap(),
+            ax_before
+        );
+        assert_eq!(
+            node.pending
+                .iter()
+                .filter_map(|action| match action {
+                    Action::Broadcast(message) => Some(message.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            expected_fifo
+        );
+        node.compact().unwrap();
+        assert!(node.machine.pool().evidence_bytes() < before_bytes);
+        assert!(
+            node.machine
+                .pool()
+                .can_retain_local_message(node.local.to_bytes(), &intent, reservation)
+                .unwrap()
+        );
+        node.drive().unwrap();
+        let released = node.signer.released_evidence_for_slot(25).unwrap();
+        assert_eq!(
+            released
+                .iter()
+                .filter(|evidence| evidence.message == intent)
+                .count(),
+            1
+        );
+        let released_messages = released
+            .iter()
+            .map(|evidence| evidence.message.clone())
+            .collect::<Vec<_>>();
+        assert!(released_messages.starts_with(&expected_fifo));
+        // Already retained exact evidence remains a zero-growth retransmit,
+        // even when every fresh release is now blocked by a stricter budget.
+        LOCAL_EVIDENCE_RESERVATION.with(|bytes| bytes.set(usize::MAX));
+        let ax_after = std::fs::read(directory.path().join("ax")).unwrap();
+        let wire = node
+            .blockstore
+            .get_experimental_pq_checkpoint()
+            .unwrap()
+            .unwrap();
+        node.pending.push_front(Action::Broadcast(intent));
+        node.drive().unwrap();
+        assert_eq!(
+            std::fs::read(directory.path().join("ax")).unwrap(),
+            ax_after
+        );
+        assert_eq!(
+            node.blockstore.get_experimental_pq_checkpoint().unwrap(),
+            Some(wire.clone())
+        );
+        let validators = std::iter::once(PqValidator {
+            id: node.local.to_bytes(),
+            stake: 1,
+            key: node.signer.public_key(),
+        })
+        .chain(signers.iter().map(|signer| PqValidator {
+            id: signer.public_key().epoch().validator,
+            stake: 1,
+            key: signer.public_key(),
+        }))
+        .collect();
+        // Replay still authenticates every raw witness. Its native validation
+        // callback uses exact capabilities measured from the real Banks above;
+        // this is a consensus journal replay, not a second Bank execution.
+        let mut config = node.machine.config().clone();
+        config.validate_execution = Arc::new(move |candidate| {
+            actual_executions
+                .get(&(candidate.reference.slot, candidate.reference.hash))
+                .filter(|(parent, _)| *parent == candidate.parent && candidate.payload == payload)
+                .map(|(_, state)| *state)
+        });
+        let restored = Quantumglow::restore(
+            config,
+            node.local.to_bytes(),
+            validators,
+            agave_pq_crypto::quantumglow::RecoveryJournal::decode(&wire).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored.recovery_journal().encode().unwrap(), wire);
+        assert_eq!(restored.finalized_chain(), node.machine.finalized_chain());
+        assert_eq!(restored.clock(), node.machine.clock());
+        assert_eq!(
+            restored.finalized_chain().last().unwrap().hash,
+            node.adopted_anchor().unwrap().hash
+        );
+    }
+
+    fn legacy_repair_certificate_tier(node: &PqNode, slot: u64, hash: Commitment) -> RepairTier {
+        if node
+            .machine
+            .finalized_chain()
+            .binary_search_by_key(&slot, |block| block.slot)
+            .is_ok_and(|index| node.machine.finalized_chain()[index].hash == hash)
+            || node.machine.pool().finalized(slot) == Some(hash)
+            || node
+                .machine
+                .pool()
+                .certificate_blocks(slot, true)
+                .contains(&hash)
+        {
+            RepairTier::Certified
+        } else if node
+            .machine
+            .pool()
+            .certificate_blocks(slot, false)
+            .contains(&hash)
+        {
+            RepairTier::Weak
+        } else {
+            RepairTier::Signed
+        }
+    }
+
+    fn repair_oracle_hash(number: u64) -> Commitment {
+        let mut hash = [0x94; 48];
+        hash[40..].copy_from_slice(&number.to_le_bytes());
+        hash
+    }
+
+    #[test]
+    fn repair_priority_keyed_certificates_match_legacy_signed_oracle() {
+        let (_directory, mut node, signers) = repair_fixture_with_signers(32);
+        for (slot, kind, count) in [
+            (2, MessageKind::NotarApproval, 1),
+            (3, MessageKind::NotarApproval, 3),
+            (4, MessageKind::NotarFallbackApproval, 1),
+            (5, MessageKind::NotarFallbackApproval, 3),
+            (6, MessageKind::NotarApproval, 3),
+            (6, MessageKind::NotarFallbackApproval, 3),
+            (7, MessageKind::NotarVote, 4),
+            (8, MessageKind::NotarApproval, 1),
+            (9, MessageKind::SkipApproval, 3),
+        ] {
+            for member in 0..count {
+                let message = ConsensusMessage {
+                    epoch: 7,
+                    slot,
+                    kind,
+                    block: (kind != MessageKind::SkipApproval).then_some(repair_oracle_hash(slot)),
+                };
+                let evidence = if member == 0 {
+                    node.signer.sign(message).unwrap()
+                } else {
+                    signers[member - 1].sign(message).unwrap()
+                };
+                let actions = node.machine.receive(evidence, node.now()).unwrap();
+                node.pending.extend(actions);
+            }
+        }
+        let anchor = node.adopted_anchor().unwrap();
+        let journal = node.machine.recovery_journal().encode().unwrap();
+        let actions = node.pending.clone();
+        let root = bank_state(&node.bank_forks.read().unwrap().root_bank());
+        for (slot, expected) in [
+            (2, RepairTier::Weak),
+            (3, RepairTier::Certified),
+            (4, RepairTier::Weak),
+            (5, RepairTier::Certified),
+            (6, RepairTier::Certified),
+            (7, RepairTier::Certified),
+            (8, RepairTier::Weak),
+            (9, RepairTier::Signed),
+        ] {
+            assert_eq!(
+                node.repair_certificate_tier(slot, repair_oracle_hash(slot)),
+                expected
+            );
+        }
+        // Same first 40 bytes, different last eight: neither certificate
+        // membership nor repair priority may collapse full-48 identities.
+        for slot in 1..=12 {
+            for hash in [repair_oracle_hash(slot), repair_oracle_hash(slot + 100)] {
+                assert_eq!(
+                    node.repair_certificate_tier(slot, hash),
+                    legacy_repair_certificate_tier(&node, slot, hash)
+                );
+            }
+        }
+        assert_eq!(
+            node.repair_certificate_tier(anchor.slot, anchor.hash),
+            RepairTier::Certified
+        );
+        let mut legacy_needed = BTreeMap::new();
+        for slot in node
+            .machine
+            .pool()
+            .active_slots()
+            .filter(|slot| *slot > anchor.slot)
+        {
+            for hash in node.machine.pool().certificate_blocks(slot, false) {
+                legacy_needed.insert(
+                    hash,
+                    RepairPriority {
+                        tier: legacy_repair_certificate_tier(&node, slot, hash),
+                        slot,
+                    },
+                );
+            }
+        }
+        assert_eq!(node.needed_parent_repairs(anchor), legacy_needed);
+        // Compaction can improve several existing keys without a new enqueue.
+        // It must invalidate cached ordering, but preserve the old boundary:
+        // queues are re-sorted only when a ready request is actually emitted.
+        for &hash in legacy_needed.keys().rev() {
+            node.request_repair_with_priority(hash, RepairPriority::default())
+                .unwrap();
+        }
+        let mut expected_queues = node
+            .outbound
+            .iter()
+            .map(|(peer, queue)| (*peer, queue.repairs.clone()))
+            .collect::<BTreeMap<_, _>>();
+        node.compact().unwrap();
+        assert_eq!(
+            node.parent_repairs
+                .iter()
+                .map(|(hash, retry)| (*hash, retry.priority))
+                .collect::<BTreeMap<_, _>>(),
+            legacy_needed
+        );
+        for (peer, queue) in &node.outbound {
+            assert_eq!(queue.repairs, expected_queues[peer]);
+            assert!(!queue.repairs_ordered);
+        }
+        let &hash = legacy_needed.keys().next().unwrap();
+        node.parent_repairs.get_mut(&hash).unwrap().due = 0;
+        node.request_repair_with_priority(hash, legacy_needed[&hash])
+            .unwrap();
+        for (peer, expected) in &mut expected_queues {
+            expected
+                .make_contiguous()
+                .sort_by_key(|hash| legacy_needed[hash]);
+            assert_eq!(node.outbound[peer].repairs, *expected);
+        }
+        assert_eq!(node.machine.recovery_journal().encode().unwrap(), journal);
+        assert_eq!(node.pending, actions);
+        assert_eq!(
+            bank_state(&node.bank_forks.read().unwrap().root_bank()),
+            root
+        );
+    }
+
+    #[derive(Default)]
+    struct LegacyRepairQueueOracle {
+        requests: BTreeMap<Commitment, RepairPriority>,
+        queues: BTreeMap<Pubkey, VecDeque<Commitment>>,
+        sorts: usize,
+    }
+
+    impl LegacyRepairQueueOracle {
+        fn request(&mut self, hash: Commitment, priority: RepairPriority, ready: bool) {
+            if !self.requests.contains_key(&hash) && self.requests.len() >= MAX_PARENT_REPAIRS {
+                let (&evict, &worst) = self
+                    .requests
+                    .iter()
+                    .max_by_key(|(hash, priority)| (**priority, **hash))
+                    .unwrap();
+                if priority >= worst {
+                    return;
+                }
+                self.requests.remove(&evict);
+                for queue in self.queues.values_mut() {
+                    queue.retain(|queued| *queued != evict);
+                }
+            }
+            let current = self.requests.entry(hash).or_insert(priority);
+            *current = (*current).min(priority);
+            if !ready {
+                return;
+            }
+            for queue in self.queues.values_mut() {
+                if !queue.contains(&hash) {
+                    queue.push_back(hash);
+                }
+                queue
+                    .make_contiguous()
+                    .sort_by_key(|hash| self.requests.get(hash).copied().unwrap_or_default());
+                self.sorts += 1;
+            }
+        }
+
+        fn assert_matches(&self, node: &PqNode) {
+            assert_eq!(
+                node.parent_repairs
+                    .iter()
+                    .map(|(hash, retry)| (*hash, retry.priority))
+                    .collect::<BTreeMap<_, _>>(),
+                self.requests
+            );
+            for (peer, expected) in &self.queues {
+                let actual = &node.outbound[peer];
+                assert_eq!(&actual.repairs, expected);
+                assert_eq!(actual.queued_repairs, expected.iter().copied().collect());
+            }
+        }
+
+        fn step(
+            &mut self,
+            node: &mut PqNode,
+            hash: Commitment,
+            priority: RepairPriority,
+            ready: bool,
+        ) {
+            if let Some(retry) = node.parent_repairs.get_mut(&hash) {
+                retry.due = if ready { 0 } else { u64::MAX };
+            } else {
+                assert!(ready);
+            }
+            self.request(hash, priority, ready);
+            node.request_repair_with_priority(hash, priority).unwrap();
+            self.assert_matches(node);
+        }
+    }
+
+    #[test]
+    fn repair_priority_queue_order_matches_legacy_retry_pressure_and_backpressure() {
+        let (_directory, mut node) = repair_fixture();
+        let journal = node.machine.recovery_journal().encode().unwrap();
+        let root = bank_state(&node.bank_forks.read().unwrap().root_bank());
+        let mut oracle = LegacyRepairQueueOracle {
+            queues: node
+                .outbound
+                .keys()
+                .map(|peer| (*peer, VecDeque::new()))
+                .collect(),
+            ..LegacyRepairQueueOracle::default()
+        };
+        for number in 0..MAX_PARENT_REPAIRS as u64 {
+            oracle.step(
+                &mut node,
+                repair_oracle_hash(number),
+                RepairPriority {
+                    tier: RepairTier::Signed,
+                    slot: 1000 + number % 7,
+                },
+                true,
+            );
+        }
+        let sorts = node
+            .outbound
+            .values()
+            .map(|queue| queue.repair_sorts)
+            .sum::<usize>();
+        // Exact duplicate retries under complete transport backpressure do
+        // not alter membership or any order key, so no new sort is needed.
+        for _ in 0..20 {
+            oracle.step(
+                &mut node,
+                repair_oracle_hash(0),
+                RepairPriority {
+                    tier: RepairTier::Signed,
+                    slot: 1000,
+                },
+                true,
+            );
+        }
+        assert_eq!(
+            node.outbound
+                .values()
+                .map(|queue| queue.repair_sorts)
+                .sum::<usize>(),
+            sorts
+        );
+        // An improvement before the retry deadline changes the key but must
+        // defer reordering until the same old ready-request sort boundary.
+        oracle.step(
+            &mut node,
+            repair_oracle_hash(37),
+            RepairPriority {
+                tier: RepairTier::Certified,
+                slot: 37,
+            },
+            false,
+        );
+        oracle.step(
+            &mut node,
+            repair_oracle_hash(0),
+            RepairPriority {
+                tier: RepairTier::Signed,
+                slot: 1000,
+            },
+            true,
+        );
+        // At capacity: an equal/worse request is ignored, a causal request
+        // evicts exactly the old worst (priority, full-48 hash) choice.
+        oracle.step(
+            &mut node,
+            repair_oracle_hash(1000),
+            RepairPriority::default(),
+            true,
+        );
+        oracle.step(
+            &mut node,
+            repair_oracle_hash(1001),
+            RepairPriority {
+                tier: RepairTier::Weak,
+                slot: 1001,
+            },
+            true,
+        );
+        let peer = *node.outbound.keys().next().unwrap();
+        let mut frames = Vec::new();
+        node.outbound
+            .get_mut(&peer)
+            .unwrap()
+            .flush(
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                |frame| {
+                    frames.push(frame.to_vec());
+                    true
+                },
+            )
+            .unwrap();
+        for frame in frames {
+            assert_eq!(frame[0], 5);
+            assert_eq!(
+                &frame[1..],
+                &oracle.queues.get_mut(&peer).unwrap().pop_front().unwrap()
+            );
+        }
+        oracle.assert_matches(&node);
+        // This peer alone needs a re-enqueue/sort; untouched peers keep their
+        // independently ordered FIFO and do not redo the same sort.
+        let before = node
+            .outbound
+            .iter()
+            .map(|(peer, queue)| (*peer, queue.repair_sorts))
+            .collect::<BTreeMap<_, _>>();
+        oracle.step(
+            &mut node,
+            repair_oracle_hash(37),
+            RepairPriority {
+                tier: RepairTier::Certified,
+                slot: 37,
+            },
+            true,
+        );
+        for (id, queue) in &node.outbound {
+            assert_eq!(queue.repair_sorts, before[id] + usize::from(*id == peer));
+        }
+        assert!(
+            node.outbound
+                .values()
+                .map(|queue| queue.repair_sorts)
+                .sum::<usize>()
+                < oracle.sorts
+        );
+        assert_eq!(node.machine.recovery_journal().encode().unwrap(), journal);
+        assert_eq!(
+            bank_state(&node.bank_forks.read().unwrap().root_bank()),
+            root
+        );
     }
 
     #[test]
@@ -16568,6 +19445,45 @@ mod tests {
     }
 
     #[test]
+    fn finalized_compute_metrics_distinguish_missing_zero_failure_and_empty() {
+        let transaction = VersionedTransaction::from(Transaction::new_unsigned(Message::default()));
+        let record = |status, compute_units_consumed, cost_units| {
+            (
+                transaction.clone(),
+                TransactionStatusMeta {
+                    status,
+                    compute_units_consumed,
+                    cost_units,
+                    ..TransactionStatusMeta::default()
+                },
+                vec![],
+            )
+        };
+        let records = [
+            record(Ok(()), Some(0), Some(5)),
+            record(Err(TransactionError::AccountNotFound), Some(7), Some(11)),
+            record(Ok(()), None, None),
+            record(Ok(()), Some(u64::MAX), Some(u64::MAX)),
+        ];
+        assert_eq!(
+            finalized_compute_metrics(&records),
+            FinalizedComputeMetrics {
+                failed_transactions: 1,
+                svm_observed_transactions: 3,
+                svm_zero_transactions: 1,
+                svm_units_sum: u128::from(u64::MAX) + 7,
+                svm_units_max: u64::MAX,
+                cost_observed_transactions: 3,
+                cost_units_sum: u128::from(u64::MAX) + 16,
+            }
+        );
+        assert_eq!(
+            finalized_compute_metrics(&[]),
+            FinalizedComputeMetrics::default()
+        );
+    }
+
+    #[test]
     fn certified_promotion_exposes_state_before_receipts_and_never_reexecutes() {
         for corrupt_archive in [false, true] {
             let GenesisConfigInfo {
@@ -16604,6 +19520,19 @@ mod tests {
             let candidate =
                 Arc::new(Bank::new_isolated_pq_child(root.clone(), *root.leader(), 1).unwrap());
             let mut record = process_with_status(&candidate, transaction.clone()).unwrap();
+            let compute = finalized_compute_metrics(std::slice::from_ref(&record));
+            assert_eq!(compute.svm_observed_transactions, 1);
+            assert!(compute.svm_units_sum > 0);
+            assert_eq!(
+                compute.svm_units_sum,
+                u128::from(record.1.compute_units_consumed.unwrap())
+            );
+            assert_eq!(compute.cost_observed_transactions, 1);
+            assert_eq!(
+                compute.cost_units_sum,
+                u128::from(candidate.read_cost_tracker().unwrap().block_cost())
+            );
+            assert!(candidate.read_cost_tracker().unwrap().get_block_limit() > 0);
             let payload = encode_block(&[bincode::serialize(&transaction).unwrap()]).unwrap();
             complete_bank(
                 &candidate,

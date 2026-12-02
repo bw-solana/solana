@@ -13,7 +13,7 @@ use {
     zeroize::Zeroizing,
 };
 
-pub const AX_MAX_SLOTS: u32 = 18_000;
+pub const AX_MAX_SLOTS: u32 = 65_536;
 pub const AX_KEYS_PER_SLOT: usize = 13;
 pub const AX_PUBLIC_KEY_BYTES: usize = 24;
 pub const AX_WOTS_SIGNATURE_BYTES: usize = 952;
@@ -442,6 +442,18 @@ impl AxKeypair {
         index: u8,
         message: &[u8],
     ) -> Result<AxSignature, AxError> {
+        let timing = crate::observability::Timer::start(if role.is_zero() { 18 } else { 19 });
+        let result = self.sign_reserved_algorithm(slot, role, index, message);
+        timing.finish(result.is_ok());
+        result
+    }
+    fn sign_reserved_algorithm(
+        &self,
+        slot: u64,
+        role: AxRole,
+        index: u8,
+        message: &[u8],
+    ) -> Result<AxSignature, AxError> {
         self.material.epoch.ordinal(slot, role, index)?;
         let context = key_context(&self.material.epoch, slot, role, index);
         if role.is_zero() {
@@ -495,6 +507,20 @@ pub fn verify(
     public: &AxPublicKey,
     signature: &AxSignature,
 ) -> Result<(), AxError> {
+    let timing = crate::observability::Timer::start(if role.is_zero() { 20 } else { 21 });
+    let result = verify_algorithm(epoch, slot, role, index, message, public, signature);
+    timing.finish(result.is_ok());
+    result
+}
+fn verify_algorithm(
+    epoch: &AxEpoch,
+    slot: u64,
+    role: AxRole,
+    index: u8,
+    message: &[u8],
+    public: &AxPublicKey,
+    signature: &AxSignature,
+) -> Result<(), AxError> {
     epoch.ordinal(slot, role, index)?;
     let context = key_context(epoch, slot, role, index);
     if role.is_zero() {
@@ -537,6 +563,20 @@ pub fn verify(
 
 #[allow(clippy::too_many_arguments)]
 pub fn verify_inclusion(
+    epoch: &AxEpoch,
+    root: &AxRoot,
+    slot: u64,
+    role: AxRole,
+    index: u8,
+    key: &AxPublicKey,
+    proof: &[AxRoot],
+) -> Result<(), AxError> {
+    let timing = crate::observability::Timer::start(22);
+    let result = verify_inclusion_algorithm(epoch, root, slot, role, index, key, proof);
+    timing.finish(result.is_ok());
+    result
+}
+fn verify_inclusion_algorithm(
     epoch: &AxEpoch,
     root: &AxRoot,
     slot: u64,
@@ -759,6 +799,160 @@ mod tests {
             generation: 4,
             first_slot: 20,
             slots: 2,
+        }
+    }
+    #[test]
+    fn extended_epoch_bounds_preserve_legacy_and_last_slot_context() {
+        for slots in [18_000, AX_MAX_SLOTS] {
+            let value = AxEpoch { slots, ..epoch() };
+            value.validate().unwrap();
+            assert_eq!(AxEpoch::decode(&value.encode()).unwrap(), value);
+            let last = value.first_slot + u64::from(slots) - 1;
+            assert_eq!(
+                value.ordinal(last, AxRole::SkipApproval, 0).unwrap(),
+                slots as usize * AX_KEYS_PER_SLOT - 1
+            );
+            assert_eq!(
+                value.ordinal(last + 1, AxRole::SkipVote, 0),
+                Err(AxError::Exhausted)
+            );
+            assert_eq!(
+                value.ordinal(value.first_slot - 1, AxRole::SkipVote, 0),
+                Err(AxError::Context)
+            );
+        }
+        for value in [
+            AxEpoch {
+                slots: 0,
+                ..epoch()
+            },
+            AxEpoch {
+                slots: AX_MAX_SLOTS + 1,
+                ..epoch()
+            },
+            AxEpoch {
+                first_slot: u64::MAX - u64::from(AX_MAX_SLOTS) + 1,
+                slots: AX_MAX_SLOTS,
+                ..epoch()
+            },
+        ] {
+            assert_eq!(value.validate(), Err(AxError::Bounds));
+            assert_eq!(AxEpoch::decode(&value.encode()), Err(AxError::Bounds));
+        }
+    }
+
+    #[test]
+    fn extended_epoch_last_slot_real_signature_and_authenticated_path() {
+        use crate::consensus::{
+            ConsensusError, ConsensusMessage, ConsensusPublicKey, MAX_SIGNED_EVIDENCE_WIRE_BYTES,
+            MessageKind, SignedEvidence, sign_bytes,
+        };
+        for (slots, expected_depth) in [(18_000, 19), (AX_MAX_SLOTS, 20)] {
+            let value = AxEpoch { slots, ..epoch() };
+            let last = value.first_slot + u64::from(value.slots) - 1;
+            let seed = Zeroizing::new([0x6d; 32]);
+            // Only the exercised slot has genuine derived public keys. Other
+            // committed leaves are synthetic, avoiding whole-epoch WOTS work
+            // while testing the real maximum-height authentication path.
+            let mut keys = vec![[0; AX_PUBLIC_KEY_BYTES]; slots as usize * AX_KEYS_PER_SLOT];
+            for offset in 0..AX_KEYS_PER_SLOT {
+                let (role, index) = AxRole::at_offset(offset);
+                keys[(slots as usize - 1) * AX_KEYS_PER_SLOT + offset] =
+                    public_from_seed(&seed, &value, last, role, index);
+            }
+            let material = Arc::new(AxPublicMaterial::from_keys(value.clone(), keys).unwrap());
+            let mut signer = AxKeypair {
+                seed,
+                material: Arc::clone(&material),
+                used: BTreeSet::new(),
+            };
+            let cached = ConsensusPublicKey::from_authorized_material(
+                Arc::clone(&material),
+                &FalconKeypair::generate(),
+            )
+            .unwrap();
+            let cold = ConsensusPublicKey::from_bytes(cached.as_bytes()).unwrap();
+            for (role, kind, block) in [
+                (AxRole::NotarVote, MessageKind::NotarVote, Some([0x38; 48])),
+                (AxRole::FinalVote, MessageKind::FinalVote, None),
+            ] {
+                let message = ConsensusMessage {
+                    epoch: value.epoch,
+                    slot: last,
+                    kind,
+                    block,
+                };
+                let payload = if role.is_zero() {
+                    Vec::new()
+                } else {
+                    sign_bytes(&value.chain, &value.validator, &message).unwrap()
+                };
+                let signature = signer.sign(last, role, 0, &payload).unwrap();
+                let public = material.public_key(last, role, 0).unwrap();
+                let proof = material.proof(last, role, 0).unwrap();
+                assert_eq!(proof.len(), expected_depth);
+                verify_inclusion(&value, &material.root(), last, role, 0, &public, &proof).unwrap();
+                verify(&value, last, role, 0, &payload, &public, &signature).unwrap();
+                let evidence = SignedEvidence::from_ax_signature(
+                    value.validator,
+                    message,
+                    0,
+                    &material,
+                    &signature,
+                )
+                .unwrap();
+                let wire = evidence.encode().unwrap();
+                if slots == AX_MAX_SLOTS && !role.is_zero() {
+                    assert_eq!(wire.len() + 4, 2048);
+                }
+                assert!(wire.len() <= MAX_SIGNED_EVIDENCE_WIRE_BYTES);
+                let decoded = SignedEvidence::decode(&wire).unwrap();
+                assert_eq!(decoded.validator, evidence.validator);
+                assert_eq!(decoded.message, evidence.message);
+                assert_eq!(decoded.signature, evidence.signature);
+                decoded.verify(&value.chain, &cold).unwrap();
+                let compact = decoded.for_cached_material().unwrap();
+                compact.verify(&value.chain, &cached).unwrap();
+                assert!(compact.verify(&value.chain, &cold).is_err());
+                let mut wrong_chain = value.chain;
+                wrong_chain[31] ^= 1;
+                assert_eq!(
+                    decoded.verify(&wrong_chain, &cold),
+                    Err(ConsensusError::Context)
+                );
+                // A correctly sized signature carrying a path beyond the
+                // configured maximum is rejected by both codec entrypoints.
+                let mut oversized = evidence.clone();
+                oversized.signature[25] = 21;
+                oversized
+                    .signature
+                    .splice(26..26, vec![0; (21 - proof.len()) * 48]);
+                assert_eq!(oversized.encode(), Err(ConsensusError::Encoding));
+                let signature_start = wire.len() - evidence.signature.len();
+                let mut oversized_wire = wire[..signature_start].to_vec();
+                oversized_wire[signature_start - 4..signature_start]
+                    .copy_from_slice(&(oversized.signature.len() as u32).to_le_bytes());
+                oversized_wire.extend_from_slice(&oversized.signature);
+                assert!(matches!(
+                    SignedEvidence::decode(&oversized_wire),
+                    Err(ConsensusError::Encoding)
+                ));
+                assert_eq!(
+                    signer.sign(last, role, 0, &payload),
+                    Err(AxError::AlreadyUsed)
+                );
+                assert_eq!(
+                    signer.sign(last + 1, role, 0, &payload),
+                    Err(AxError::Exhausted)
+                );
+                assert!(verify(&value, last - 1, role, 0, &payload, &public, &signature).is_err());
+                let mut altered = proof;
+                altered[expected_depth - 1][47] ^= 1;
+                assert_eq!(
+                    verify_inclusion(&value, &material.root(), last, role, 0, &public, &altered),
+                    Err(AxError::Root)
+                );
+            }
         }
     }
     #[test]

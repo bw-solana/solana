@@ -23,8 +23,12 @@ pub type Commitment = [u8; 48];
 pub const MAX_VALIDATORS: usize = 2048;
 pub const MAX_SLOT_WINDOW: u64 = 128;
 pub const MAX_EPOCH_SLOTS: u64 = crate::ax::AX_MAX_SLOTS as u64;
-pub const MAX_EVIDENCE_BYTES: usize = 64 * 1024 * 1024;
+// Bound retained authenticated evidence without evicting first votes or
+// equivocations. This gives a lagging eight-member node room to retain several
+// thousand slots while recovering; it is not an epoch-wide liveness guarantee.
+pub const MAX_EVIDENCE_BYTES: usize = 1024 * 1024 * 1024;
 pub const MAX_SIGNED_EVIDENCE_WIRE_BYTES: usize = 4096;
+const MAX_AX_PROOF_NODES: u8 = 4 + crate::ax::AX_MAX_SLOTS.next_power_of_two().ilog2() as u8;
 pub const CONSENSUS_PUBLIC_KEY_BYTES: usize =
     1 + FALCON_PUBLIC_KEY_BYTES + AxEpoch::ENCODED_BYTES + 48 + FALCON_SIGNATURE_BYTES;
 
@@ -709,7 +713,7 @@ impl EvidenceAuthentication {
 }
 
 fn valid_signature_wire(role: AxRole, bytes: &[u8]) -> bool {
-    if bytes.len() < 26 || bytes[0] >= role.capacity() || bytes[25] > 19 {
+    if bytes.len() < 26 || bytes[0] >= role.capacity() || bytes[25] > MAX_AX_PROOF_NODES {
         return false;
     }
     let actual = if role.is_zero() { 24 } else { 952 };
@@ -880,6 +884,39 @@ impl ConsensusPool {
     ) -> Result<Vec<ConsensusEvent>, ConsensusError> {
         self.insert_authenticated(evidence, None)
     }
+    /// Reserve space before releasing a new local Ax witness. The owner must
+    /// serialize this query with insertion. A larger reservation is permitted
+    /// for a stricter caller budget, never a smaller-than-wire reservation.
+    /// Exact retained keys and pruned inputs cannot grow the evidence pool.
+    pub fn can_retain_local_message(
+        &self,
+        validator: [u8; 32],
+        message: &ConsensusMessage,
+        reserved_bytes: usize,
+    ) -> Result<bool, ConsensusError> {
+        if message.epoch != self.epoch
+            || message.slot < self.first_slot
+            || message.slot >= self.end_slot
+        {
+            return Err(ConsensusError::Context);
+        }
+        message.encode()?;
+        if !self.validators.contains_key(&validator) {
+            return Err(ConsensusError::Membership);
+        }
+        if message.slot <= self.pruned_through
+            || self.slots.get(&message.slot).is_some_and(|slot| {
+                slot.evidence
+                    .contains_key(&(validator, message.kind, message.block))
+            })
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .evidence_bytes
+            .saturating_add(reserved_bytes.max(MAX_SIGNED_EVIDENCE_WIRE_BYTES))
+            <= MAX_EVIDENCE_BYTES)
+    }
     pub(crate) fn insert_authenticated(
         &mut self,
         evidence: SignedEvidence,
@@ -910,13 +947,13 @@ impl ConsensusPool {
             return Ok(vec![]);
         }
         let key = (evidence.validator, m.kind, m.block);
-        let slot = self.slots.entry(m.slot).or_default();
-        if slot.evidence.contains_key(&key) {
+        let slot = self.slots.get(&m.slot);
+        if slot.is_some_and(|slot| slot.evidence.contains_key(&key)) {
             return Ok(vec![]);
         }
         let prior: Vec<_> = slot
-            .evidence
-            .keys()
+            .into_iter()
+            .flat_map(|slot| slot.evidence.keys())
             .filter(|(id, _, _)| *id == evidence.validator)
             .copied()
             .collect();
@@ -927,7 +964,7 @@ impl ConsensusPool {
                 }) {
                     // Definition 12 retains the first initial vote. Keep the authenticated
                     // pair separately for attribution, without counting the stake twice.
-                    let old = slot.evidence[conflict].clone();
+                    let old = slot.unwrap().evidence[conflict].clone();
                     let size = evidence.wire_bytes()?;
                     if self.evidence_bytes.saturating_add(size) > MAX_EVIDENCE_BYTES {
                         return Err(ConsensusError::Bounds);
@@ -974,6 +1011,9 @@ impl ConsensusPool {
         }
         self.evidence_bytes += size;
         let slot_number = m.slot;
+        // Refusing capacity must not even create an empty slot: callers may
+        // reject this peer input without journaling any machine mutation.
+        let slot = self.slots.entry(slot_number).or_default();
         slot.evidence.insert(key, evidence);
         Ok(recompute_events(
             slot_number,
@@ -1450,6 +1490,94 @@ mod tests {
             before + 1,
             "an independently constructed pool never trusts another instance's proof"
         );
+    }
+
+    #[test]
+    fn local_evidence_capacity_reserves_wire_and_peer_bounds_are_atomic() {
+        let (keys, validators) = setup();
+        let good = sign(&keys[0], 0, MessageKind::NotarVote, Some([9; 48]));
+        // Exercise admission beyond the former limit without allocating a
+        // large witness history; the boundary controls below use the new cap.
+        let mut beyond_legacy = ConsensusPool::new([1; 32], 2, validators.clone(), 10, 1).unwrap();
+        beyond_legacy.evidence_bytes = 64 * 1024 * 1024;
+        assert!(
+            beyond_legacy
+                .can_retain_local_message([0; 32], &good.message, 0)
+                .unwrap()
+        );
+        beyond_legacy.insert(good.clone()).unwrap();
+        assert!(beyond_legacy.evidence_bytes() > 64 * 1024 * 1024);
+        assert_eq!(beyond_legacy.retained_evidence(10).len(), 1);
+        let mut pool = ConsensusPool::new([1; 32], 2, validators, 10, 1).unwrap();
+        pool.evidence_bytes = MAX_EVIDENCE_BYTES - MAX_SIGNED_EVIDENCE_WIRE_BYTES;
+        assert!(
+            pool.can_retain_local_message([0; 32], &good.message, 0)
+                .unwrap()
+        );
+        pool.evidence_bytes += 1;
+        assert!(
+            !pool
+                .can_retain_local_message([0; 32], &good.message, 0)
+                .unwrap()
+        );
+        assert!(
+            !pool
+                .can_retain_local_message([0; 32], &good.message, usize::MAX)
+                .unwrap()
+        );
+        pool.evidence_bytes = MAX_EVIDENCE_BYTES;
+        let prepared = pool.evidence_verifier().prepare(good.clone());
+        assert_eq!(pool.insert_prepared(prepared), Err(ConsensusError::Bounds));
+        assert!(pool.slots.is_empty());
+        assert!(pool.equivocations.is_empty());
+        assert_eq!(pool.evidence_bytes(), MAX_EVIDENCE_BYTES);
+        let mut invalid = good.clone();
+        *invalid.signature.last_mut().unwrap() ^= 1;
+        assert_eq!(pool.insert(invalid), Err(ConsensusError::Signature));
+        assert!(pool.slots.is_empty());
+        let mut wrong_epoch = good.message.clone();
+        wrong_epoch.epoch += 1;
+        assert_eq!(
+            pool.can_retain_local_message([0; 32], &wrong_epoch, 0),
+            Err(ConsensusError::Context)
+        );
+        assert_eq!(
+            pool.can_retain_local_message([99; 32], &good.message, 0),
+            Err(ConsensusError::Membership)
+        );
+        pool.evidence_bytes = 0;
+        pool.insert(good.clone()).unwrap();
+        pool.evidence_bytes = MAX_EVIDENCE_BYTES;
+        assert!(
+            pool.can_retain_local_message([0; 32], &good.message, usize::MAX)
+                .unwrap()
+        );
+        assert_eq!(pool.insert(good.clone()), Ok(vec![]));
+        assert_eq!(pool.retained_evidence(10).len(), 1);
+        let conflict = sign(
+            &keys[0].faulty_clone_for_test(),
+            0,
+            MessageKind::SkipVote,
+            None,
+        );
+        assert!(
+            !pool
+                .can_retain_local_message([0; 32], &conflict.message, 0)
+                .unwrap()
+        );
+        assert_eq!(pool.insert(conflict), Err(ConsensusError::Bounds));
+        assert!(pool.equivocations.is_empty());
+        assert_eq!(pool.retained_evidence(10).len(), 1);
+        assert_eq!(pool.evidence_bytes(), MAX_EVIDENCE_BYTES);
+        pool.prune_through(10).unwrap();
+        pool.evidence_bytes = MAX_EVIDENCE_BYTES;
+        assert!(
+            pool.can_retain_local_message([0; 32], &good.message, usize::MAX)
+                .unwrap()
+        );
+        assert_eq!(pool.insert(good), Ok(vec![]));
+        assert!(pool.slots.is_empty());
+        assert_eq!(pool.evidence_bytes(), MAX_EVIDENCE_BYTES);
     }
 
     #[test]

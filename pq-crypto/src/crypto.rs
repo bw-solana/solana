@@ -306,15 +306,17 @@ impl FalconPublicKey {
     ) -> Result<(), CryptoError> {
         let framed = signature_message(chain, domain, message)?;
         if !matches!(domain, Domain::Transaction | Domain::LeaderBatch) {
-            return self.verify_framed(&framed, signature, FalconBackend::current());
+            return self.verify_framed(domain, &framed, signature, FalconBackend::current());
         }
         let cache_key = verification_cache_key(&self.0, chain, domain, &framed, &signature.0);
         if cached_verification(&cache_key) {
             VERIFICATION_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            crate::observability::cache_lookup(domain as usize - 1, true);
             return Ok(());
         }
         VERIFICATION_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
-        self.verify_framed(&framed, signature, FalconBackend::current())?;
+        crate::observability::cache_lookup(domain as usize - 1, false);
+        self.verify_framed(domain, &framed, signature, FalconBackend::current())?;
         // Only successful vendor verification is cached. If a cache lock is
         // poisoned, bypass caching; it never changes a verification decision.
         if let Ok(mut cache) = verification_cache_shard(&cache_key).lock() {
@@ -333,16 +335,19 @@ impl FalconPublicKey {
         backend: FalconBackend,
     ) -> Result<(), CryptoError> {
         let framed = signature_message(chain, domain, message)?;
-        self.verify_framed(&framed, signature, backend)
+        self.verify_framed(domain, &framed, signature, backend)
     }
 
     fn verify_framed(
         &self,
+        domain: Domain,
         framed: &[u8],
         signature: &FalconSignature,
         backend: FalconBackend,
     ) -> Result<(), CryptoError> {
+        let timing = crate::observability::Timer::start((domain as usize - 1) * 2 + 1);
         let result = backend.verify(&signature.0, framed, &self.0);
+        timing.finish(result == 0);
         if result == 0 {
             Ok(())
         } else {
@@ -546,7 +551,9 @@ impl FalconKeypair {
         let framed = signature_message(chain, domain, message)?;
         let mut signature = [0u8; FALCON_SIGNATURE_BYTES];
         let mut length = 0usize;
+        let timing = crate::observability::Timer::start((domain as usize - 1) * 2);
         let result = backend.sign(&mut signature, &mut length, &framed, &self.secret);
+        timing.finish(result == 0 && length == FALCON_SIGNATURE_BYTES);
         if result != 0 || length != FALCON_SIGNATURE_BYTES {
             return Err(CryptoError::BackendFailure);
         }
@@ -674,6 +681,65 @@ mod tests {
         rand::{RngCore, SeedableRng, rngs::StdRng},
         sha2::{Digest, Sha384},
     };
+
+    #[test]
+    fn signature_work_actual_falcon_domains_cache_and_failure() {
+        let key = FalconKeypair::generate();
+        let domains = [
+            Domain::Transaction,
+            Domain::NetworkHandshake,
+            Domain::Gossip,
+            Domain::Repair,
+            Domain::ValidatorBinding,
+            Domain::LeaderBatch,
+            Domain::Checkpoint,
+            Domain::ConsensusRoot,
+            Domain::ConsensusMaterial,
+        ];
+        let before = crate::observability::snapshot();
+        for domain in domains {
+            let signature = key
+                .sign(&[0x52; 32], domain, b"signature-work-routing-control")
+                .unwrap();
+            key.public_key()
+                .verify(
+                    &[0x52; 32],
+                    domain,
+                    b"signature-work-routing-control",
+                    &signature,
+                )
+                .unwrap();
+            assert!(
+                key.public_key()
+                    .verify(&[0x52; 32], domain, b"different-message", &signature)
+                    .is_err()
+            );
+            if matches!(domain, Domain::Transaction | Domain::LeaderBatch) {
+                let hits = crate::observability::snapshot().falcon_math_cache_hits_by_domain
+                    [domain as usize - 1];
+                key.public_key()
+                    .verify(
+                        &[0x52; 32],
+                        domain,
+                        b"signature-work-routing-control",
+                        &signature,
+                    )
+                    .unwrap();
+                assert!(
+                    crate::observability::snapshot().falcon_math_cache_hits_by_domain
+                        [domain as usize - 1]
+                        > hits
+                );
+            }
+        }
+        let after = crate::observability::snapshot();
+        for domain in domains {
+            let i = (domain as usize - 1) * 2;
+            assert!(after.operations[i].count > before.operations[i].count);
+            assert!(after.operations[i + 1].count >= before.operations[i + 1].count + 2);
+            assert!(after.operations[i + 1].failures > before.operations[i + 1].failures);
+        }
+    }
 
     fn sha2_commitment_oracle(domain: &[u8], parts: &[&[u8]]) -> [u8; 48] {
         let mut framed = b"agave-pq-commitment-v1".to_vec();

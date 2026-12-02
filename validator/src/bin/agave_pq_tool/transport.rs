@@ -43,7 +43,9 @@ pub(super) fn is_transient(error: &anyhow::Error) -> bool {
     if let Some(status) = error.status() {
         return matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504);
     }
-    if error.is_builder() || error.is_decode() || error.is_redirect() {
+    // reqwest also labels response-body read timeouts as Decode. They retain
+    // their timeout cause and must use the same finite transport retry policy.
+    if error.is_builder() || error.is_redirect() || (error.is_decode() && !error.is_timeout()) {
         return false;
     }
     // Sending/receiving valid HTTP bytes can fail after the server accepts a
@@ -258,6 +260,11 @@ pub(super) mod testing {
             body: Vec<u8>,
             delay: Duration,
         },
+        DelayedBody {
+            code: u16,
+            body: Vec<u8>,
+            delay: Duration,
+        },
     }
 
     pub fn json_reply(code: u16, value: Value) -> Reply {
@@ -336,16 +343,29 @@ pub(super) mod testing {
                     let mut body = vec![0; length];
                     socket.read_exact(&mut body).unwrap();
                     recorded.lock().unwrap().push(body);
-                    if let Reply::Http { code, body, delay } = reply {
+                    let (code, body, delay, delay_body) = match reply {
+                        Reply::Disconnect => return,
+                        Reply::Http { code, body, delay } => (code, body, delay, false),
+                        Reply::DelayedBody { code, body, delay } => (code, body, delay, true),
+                    };
+                    if !delay_body {
                         thread::sleep(delay);
-                        let _ = write!(
-                            socket,
-                            "HTTP/1.1 {code} Test\r\nContent-Type: \
-                             application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = socket.write_all(&body);
                     }
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 {code} Test\r\nContent-Type: \
+                         application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let prefix = if delay_body {
+                        assert!(!body.is_empty(), "delayed body must require a read");
+                        let _ = socket.write_all(&body[..1]);
+                        thread::sleep(delay);
+                        1
+                    } else {
+                        0
+                    };
+                    let _ = socket.write_all(&body[prefix..]);
                 }));
             }
             for worker in workers {
@@ -423,6 +443,103 @@ mod tests {
         assert!((1..=3).contains(&requests.len()));
         assert!(requests.iter().all(|request| request == &requests[0]));
         assert_eq!(rpc.retry_statistics()["recovered_requests"], 0);
+    }
+
+    #[test]
+    fn body_timeout_is_transient_but_non_timeout_decode_remains_permanent() {
+        let server = mock(vec![Reply::DelayedBody {
+            code: 200,
+            body: b"{}".to_vec(),
+            delay: Duration::from_millis(300),
+        }]);
+        let rpc = rpc(Duration::from_millis(100), Duration::from_secs(1));
+        let error = rpc
+            .client
+            .post(&server.url)
+            .body("{}")
+            .timeout(Duration::from_millis(100))
+            .send()
+            .unwrap()
+            .bytes()
+            .unwrap_err();
+        assert!(error.is_decode());
+        assert!(error.is_timeout());
+        assert!(is_transient(&error.into()));
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+
+        let server = mock(vec![json_reply(200, json!("not an integer"))]);
+        let error = rpc
+            .client
+            .post(&server.url)
+            .body("{}")
+            .send()
+            .unwrap()
+            .json::<u64>()
+            .unwrap_err();
+        assert!(error.is_decode());
+        assert!(!error.is_timeout());
+        assert!(!is_transient(&error.into()));
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn body_timeout_reroutes_same_status_request_within_retry_budget() {
+        let expected = json!({"jsonrpc":"2.0","id":73,"result":{"value":[null]}});
+        let servers = [
+            mock(vec![Reply::DelayedBody {
+                code: 200,
+                body: serde_json::to_vec(&expected).unwrap(),
+                delay: Duration::from_millis(300),
+            }]),
+            mock(vec![json_reply(200, expected.clone())]),
+        ];
+        let urls = servers
+            .iter()
+            .map(|server| server.url.clone())
+            .collect::<Vec<_>>();
+        let request = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":73,"method":"getSignatureStatuses","params":[["exact-transaction-id"],{"searchTransactionHistory":true}]})).unwrap();
+        let rpc = rpc(Duration::from_millis(100), Duration::from_secs(1));
+        let outcome = rpc.post_json_on_endpoints(&urls, 0, &request, "getSignatureStatuses", None);
+        assert_eq!(outcome.value.unwrap(), expected);
+        assert_eq!(outcome.requests_per_endpoint, [1, 1]);
+        assert_eq!(outcome.last_endpoint, 1);
+        assert_eq!(outcome.transient_errors, 1);
+        for server in &servers {
+            assert_eq!(*server.requests.lock().unwrap(), vec![request.clone()]);
+        }
+        let metrics = rpc.retry_statistics();
+        assert_eq!(metrics["requests"], 1);
+        assert_eq!(metrics["attempts"], 2);
+        assert_eq!(metrics["recovered_requests"], 1);
+        assert_eq!(metrics["failed_requests"], 0);
+    }
+
+    #[test]
+    fn body_timeouts_share_one_deadline_and_preserve_request_identity() {
+        let server = mock(
+            (0..8)
+                .map(|_| Reply::DelayedBody {
+                    code: 200,
+                    body: b"{}".to_vec(),
+                    delay: Duration::from_millis(500),
+                })
+                .collect(),
+        );
+        let rpc = rpc(Duration::from_millis(100), Duration::from_millis(250));
+        let request = br#"{"jsonrpc":"2.0","id":91,"method":"getSignatureStatuses","params":[["same-id"],{"searchTransactionHistory":true}]}"#;
+        let started = Instant::now();
+        let error = rpc
+            .post_json_retry(&server.url, request, "getSignatureStatuses", None)
+            .unwrap_err();
+        assert!(is_transient(&error));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let requests = server.requests.lock().unwrap();
+        assert!((1..=3).contains(&requests.len()));
+        assert!(requests.iter().all(|body| body == request));
+        let metrics = rpc.retry_statistics();
+        assert_eq!(metrics["attempts"], requests.len());
+        assert_eq!(metrics["recovered_requests"], 0);
+        assert_eq!(metrics["failed_requests"], 1);
     }
 
     #[test]

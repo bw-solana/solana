@@ -22,6 +22,7 @@ pub mod drop_bank_service;
 pub mod epoch_specs;
 pub mod experimental_pq;
 mod experimental_pq_execution;
+pub(crate) mod experimental_pq_metrics;
 pub mod fetch_stage;
 pub mod forwarding_stage;
 pub mod gen_keys;

@@ -154,7 +154,7 @@ impl MetricsWriter for InfluxDbMetricsWriter {
                     warn!("submit response unsuccessful: {status} {text}",);
                 }
             } else {
-                warn!("submit error: {}", response.unwrap_err());
+                warn!("submit error: {}", response.unwrap_err().without_url());
             }
         }
     }

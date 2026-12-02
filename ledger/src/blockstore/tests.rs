@@ -1057,6 +1057,287 @@ fn pq_clock_checkpoint(ticks: &[u64]) -> Vec<u8> {
 }
 
 #[test]
+fn test_experimental_pq_startup_validation_warms_incremental_continuation() {
+    use sha2::{Digest, Sha384};
+
+    let directory = tempfile::TempDir::new().unwrap();
+    let initial = pq_clock_checkpoint(&[10, 20]);
+    {
+        let store = Blockstore::open(directory.path()).unwrap();
+        for (previous, ticks) in [(0, &[10][..]), (1, &[10, 20][..])] {
+            let journal = pq_clock_checkpoint(ticks);
+            store
+                .append_experimental_pq_checkpoint(
+                    journal[..53].try_into().unwrap(),
+                    previous,
+                    &journal[53 + previous as usize * 9..],
+                    &[],
+                )
+                .unwrap();
+        }
+    }
+    let expected = pq_clock_checkpoint(&[10, 20, 30, 40]);
+    {
+        let store = Blockstore::open(directory.path()).unwrap();
+        assert!(store.experimental_pq_journal.lock().unwrap().is_none());
+        PQ_JOURNAL_SCAN_PASSES.with(|passes| passes.set(0));
+        let mut replayed = Vec::new();
+        assert_eq!(
+            store
+                .visit_experimental_pq_journal(|header, body| {
+                    assert_eq!(&header[..], &initial[..53]);
+                    replayed.extend_from_slice(body);
+                    Ok(())
+                })
+                .unwrap(),
+            Some(initial[..53].try_into().unwrap())
+        );
+        assert_eq!(replayed, initial[53..]);
+        assert_eq!(PQ_JOURNAL_SCAN_PASSES.with(|passes| passes.get()), 3);
+        assert!(store.experimental_pq_journal.lock().unwrap().is_some());
+        for (previous, ticks) in [(2, &[10, 20, 30][..]), (3, &[10, 20, 30, 40][..])] {
+            let journal = pq_clock_checkpoint(ticks);
+            store
+                .append_experimental_pq_checkpoint(
+                    journal[..53].try_into().unwrap(),
+                    previous,
+                    &journal[53 + previous as usize * 9..],
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(
+                PQ_JOURNAL_SCAN_PASSES.with(|passes| passes.get()),
+                3,
+                "a validated startup continuation must avoid historical append scans"
+            );
+            // Compare every metadata byte against the original independent
+            // Rust SHA-384 implementation, including the continuation result.
+            let mut reference = Sha384::new();
+            reference.update(b"agave/pq/durable-recovery-journal-body/v2");
+            reference.update(&journal[53..]);
+            let mut metadata = b"PQJNL003".to_vec();
+            metadata.extend_from_slice(&(ticks.len() as u64).to_le_bytes());
+            metadata.extend_from_slice(&((journal.len() - 53) as u64).to_le_bytes());
+            metadata.extend_from_slice(&journal[..53]);
+            metadata.extend_from_slice(&reference.finalize());
+            assert_eq!(
+                store.experimental_pq_cf.get_bytes((0, [0; 48])).unwrap(),
+                Some(metadata)
+            );
+            assert_eq!(
+                store.get_experimental_pq_checkpoint().unwrap(),
+                Some(journal)
+            );
+        }
+        store
+            .put_experimental_pq_checkpoint(&expected, &[])
+            .unwrap();
+        assert!(store.experimental_pq_journal.lock().unwrap().is_none());
+    }
+    let reopened = Blockstore::open(directory.path()).unwrap();
+    assert_eq!(
+        reopened.get_experimental_pq_checkpoint().unwrap(),
+        Some(expected.clone())
+    );
+    assert_eq!(
+        agave_pq_crypto::quantumglow::RecoveryJournal::decode(&expected)
+            .unwrap()
+            .encode()
+            .unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn test_experimental_pq_startup_validation_callback_error_never_warms() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let initial = pq_clock_checkpoint(&[10]);
+    {
+        let store = Blockstore::open(directory.path()).unwrap();
+        store
+            .append_experimental_pq_checkpoint(
+                initial[..53].try_into().unwrap(),
+                0,
+                &initial[53..],
+                &[],
+            )
+            .unwrap();
+    }
+    let store = Blockstore::open(directory.path()).unwrap();
+    let metadata = store.experimental_pq_cf.get_bytes((0, [0; 48])).unwrap();
+    PQ_JOURNAL_SCAN_PASSES.with(|passes| passes.set(0));
+    assert_matches!(
+        store.visit_experimental_pq_journal(|_, _| {
+            Err(BlockstoreError::InvalidShredData("test replay callback failed".into()))
+        }),
+        Err(BlockstoreError::InvalidShredData(message)) if message == "test replay callback failed"
+    );
+    assert_eq!(PQ_JOURNAL_SCAN_PASSES.with(|passes| passes.get()), 2);
+    assert!(store.experimental_pq_journal.lock().unwrap().is_none());
+    assert_eq!(
+        store.experimental_pq_cf.get_bytes((0, [0; 48])).unwrap(),
+        metadata
+    );
+    let expected = pq_clock_checkpoint(&[10, 20]);
+    store
+        .append_experimental_pq_checkpoint(
+            expected[..53].try_into().unwrap(),
+            1,
+            &expected[62..],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(PQ_JOURNAL_SCAN_PASSES.with(|passes| passes.get()), 5);
+    assert_eq!(
+        store.get_experimental_pq_checkpoint().unwrap(),
+        Some(expected)
+    );
+}
+
+#[test]
+fn test_experimental_pq_startup_validation_cache_publish_preserves_newer_writer() {
+    for full_writer in [false, true] {
+        let directory = tempfile::TempDir::new().unwrap();
+        let initial = pq_clock_checkpoint(&[10]);
+        {
+            let store = Blockstore::open(directory.path()).unwrap();
+            store
+                .append_experimental_pq_checkpoint(
+                    initial[..53].try_into().unwrap(),
+                    0,
+                    &initial[53..],
+                    &[],
+                )
+                .unwrap();
+        }
+        let store = Blockstore::open(directory.path()).unwrap();
+        // Interleave a real synced writer precisely between the public
+        // visitor's two production helpers, after its final validation read.
+        let validated = store
+            .visit_experimental_pq_journal_validated(|_, _| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert!(store.experimental_pq_journal.lock().unwrap().is_none());
+        let advanced = pq_clock_checkpoint(&[10, 20]);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    if full_writer {
+                        store.put_experimental_pq_checkpoint(&advanced, &[])
+                    } else {
+                        store.append_experimental_pq_checkpoint(
+                            advanced[..53].try_into().unwrap(),
+                            1,
+                            &advanced[62..],
+                            &[],
+                        )
+                    }
+                })
+                .join()
+                .unwrap()
+                .unwrap();
+        });
+        let cache_snapshot = || {
+            store
+                .experimental_pq_journal
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|cached| (cached.metadata.clone(), cached.hasher.clone().finalize()))
+        };
+        let before = cache_snapshot();
+        assert_eq!(before.is_none(), full_writer);
+        store
+            .cache_validated_pq_journal(validated.accumulator.unwrap())
+            .unwrap();
+        assert_eq!(
+            cache_snapshot(),
+            before,
+            "stale validation must not replace a newer writer's cache or invalidation"
+        );
+        let expected = pq_clock_checkpoint(&[10, 20, 30]);
+        assert!(
+            store
+                .append_experimental_pq_checkpoint(
+                    expected[..53].try_into().unwrap(),
+                    1,
+                    &expected[71..],
+                    &[]
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store.get_experimental_pq_checkpoint().unwrap(),
+            Some(advanced)
+        );
+        store
+            .append_experimental_pq_checkpoint(
+                expected[..53].try_into().unwrap(),
+                2,
+                &expected[71..],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_experimental_pq_checkpoint().unwrap(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn test_experimental_pq_startup_validation_keeps_legacy_checksum_uncached() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let initial = pq_clock_checkpoint(&[10]);
+    {
+        let store = Blockstore::open(directory.path()).unwrap();
+        store.put_experimental_pq_checkpoint(&initial, &[]).unwrap();
+    }
+    let store = Blockstore::open(directory.path()).unwrap();
+    PQ_JOURNAL_SCAN_PASSES.with(|passes| passes.set(0));
+    let mut body = Vec::new();
+    store
+        .visit_experimental_pq_journal(|_, bytes| {
+            body.extend_from_slice(bytes);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(body, initial[53..]);
+    assert_eq!(PQ_JOURNAL_SCAN_PASSES.with(|passes| passes.get()), 3);
+    assert!(store.experimental_pq_journal.lock().unwrap().is_none());
+    assert!(
+        store
+            .experimental_pq_cf
+            .get_bytes((0, [0; 48]))
+            .unwrap()
+            .unwrap()
+            .starts_with(b"PQJNL002")
+    );
+    let expected = pq_clock_checkpoint(&[10, 20]);
+    store
+        .append_experimental_pq_checkpoint(
+            expected[..53].try_into().unwrap(),
+            1,
+            &expected[62..],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(PQ_JOURNAL_SCAN_PASSES.with(|passes| passes.get()), 6);
+    assert!(
+        store
+            .experimental_pq_cf
+            .get_bytes((0, [0; 48]))
+            .unwrap()
+            .unwrap()
+            .starts_with(b"PQJNL003")
+    );
+    assert_eq!(
+        store.get_experimental_pq_checkpoint().unwrap(),
+        Some(expected)
+    );
+}
+
+#[test]
 fn test_experimental_pq_streaming_hash_preserves_sha2_metadata_and_reopen() {
     use sha2::{Digest, Sha384};
 
@@ -1502,6 +1783,7 @@ fn test_experimental_pq_incremental_reopen_detects_historical_corruption() {
             .is_err()
     );
     assert_eq!(visited, 0, "whole durable prefix is checked before replay");
+    assert!(reopened.experimental_pq_journal.lock().unwrap().is_none());
     header[49..53].copy_from_slice(&2u32.to_le_bytes());
     assert!(
         reopened
@@ -1641,6 +1923,9 @@ fn test_experimental_pq_sequential_journal_detects_callback_chunk_mutation() {
                 }
             }
             let metadata = store.experimental_pq_cf.get_bytes((0, [0; 48])).unwrap();
+            // Startup begins cold. A failure in the fresh post-callback scan
+            // must not publish the already validated replay snapshot's state.
+            *store.experimental_pq_journal.lock().unwrap() = None;
             let mut bodies = Vec::new();
             assert_matches!(
                 store.visit_experimental_pq_journal(|_, body| {
@@ -1662,6 +1947,7 @@ fn test_experimental_pq_sequential_journal_detects_callback_chunk_mutation() {
                     if message == "PQ journal changed during replay"
             );
             assert_eq!(bodies, ticks, "replay snapshot must stay stable");
+            assert!(store.experimental_pq_journal.lock().unwrap().is_none());
             assert_eq!(
                 store.experimental_pq_cf.get_bytes((0, [0; 48])).unwrap(),
                 metadata
@@ -1828,7 +2114,7 @@ fn test_experimental_pq_journal_usage_reports_real_append_without_reading_histor
 fn test_experimental_pq_journal_budget_rejects_oversized_metadata_before_body_work() {
     assert_eq!(
         MAX_EXPERIMENTAL_PQ_JOURNAL_BYTES,
-        256u64 * 1024 * 1024 * 1024
+        512u64 * 1024 * 1024 * 1024
     );
     let directory = tempfile::TempDir::new().unwrap();
     let store = Blockstore::open(directory.path()).unwrap();
@@ -1857,6 +2143,20 @@ fn test_experimental_pq_journal_budget_rejects_oversized_metadata_before_body_wo
         })
     );
     let mut header: [u8; 53] = metadata[24..77].try_into().unwrap();
+    // An extended-run body beyond the former 256-GiB cap is now valid
+    // metadata. This checks the boundary without allocating journal bodies.
+    let mut beyond_previous = metadata.clone();
+    beyond_previous[16..24].copy_from_slice(&(256u64 * 1024 * 1024 * 1024 + 1).to_le_bytes());
+    store_metadata(&beyond_previous);
+    assert_eq!(
+        store
+            .experimental_pq_journal_usage()
+            .unwrap()
+            .unwrap()
+            .body_bytes,
+        256u64 * 1024 * 1024 * 1024 + 1
+    );
+    store_metadata(&metadata);
     header[49..53].copy_from_slice(&4097u32.to_le_bytes());
     let tick = [0u8]
         .into_iter()

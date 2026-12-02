@@ -105,6 +105,7 @@ pub mod blockstore_purge;
 pub mod cleanup_service;
 pub mod column;
 pub mod error;
+mod pq_entry_stream;
 pub use {
     crate::{
         blockstore::error::{BlockstoreError, Result},
@@ -114,6 +115,10 @@ pub use {
     },
     blockstore_purge::PurgeType,
     cleanup_service::*,
+    pq_entry_stream::{
+        ExperimentalPqEntryStreamBegin, ExperimentalPqEntryStreamComplete,
+        ExperimentalPqEntryStreamRecord,
+    },
     rocksdb::properties as RocksProperties,
 };
 
@@ -719,9 +724,19 @@ struct PqJournalAccumulator {
     hasher: Sha384Stream,
 }
 
+struct ValidatedPqJournal {
+    header: [u8; 53],
+    accumulator: Option<PqJournalAccumulator>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PQ_JOURNAL_SCAN_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Maximum retained authenticated PQ recovery-record body. This is a finite
 /// prototype budget; it does not reclaim history or replace a trusted checkpoint.
-pub const MAX_EXPERIMENTAL_PQ_JOURNAL_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+pub const MAX_EXPERIMENTAL_PQ_JOURNAL_BYTES: u64 = 512 * 1024 * 1024 * 1024;
 
 const MAX_PQ_PROPOSAL_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 
@@ -1217,6 +1232,15 @@ impl Blockstore {
         let guard = self.insert_shreds_lock.lock().unwrap();
         let lock_wait_us = lock_started.elapsed().as_micros();
         let acquired = Instant::now();
+        if self
+            .experimental_pq_cf
+            .get_bytes((0, pq_entry_stream::begin_key(intent.slot)))?
+            .is_some()
+        {
+            return Err(BlockstoreError::InvalidShredData(
+                "PQ entry stream already claimed proposal slot".into(),
+            ));
+        }
         if let Some(existing) = self.experimental_pq_cf.get_bytes(key)? {
             ExperimentalPqProposalIntent::decode(intent.slot, &existing)?;
             return if existing == bytes {
@@ -1519,7 +1543,7 @@ impl Blockstore {
         } else {
             let mut hasher = pq_journal_hasher();
             if previous.is_some() {
-                self.visit_experimental_pq_journal(|_, body| {
+                self.visit_experimental_pq_journal_validated(|_, body| {
                     hasher.update(body);
                     Ok(())
                 })?
@@ -1600,11 +1624,38 @@ impl Blockstore {
     /// Validate the entire raw journal before replay, then visit bounded WAL
     /// chunks. Sequential borrowed values avoid repeated point-read amplification.
     /// A fresh third scan after callbacks detects changes hidden by the replay
-    /// iterator's snapshot. No complete-history allocation is used.
+    /// iterator's snapshot. Only a fully validated, still-current 003 journal
+    /// warms the append continuation. No complete-history allocation is used.
     pub fn visit_experimental_pq_journal(
         &self,
-        mut visitor: impl FnMut(&[u8; 53], &[u8]) -> Result<()>,
+        visitor: impl FnMut(&[u8; 53], &[u8]) -> Result<()>,
     ) -> Result<Option<[u8; 53]>> {
+        let Some(validated) = self.visit_experimental_pq_journal_validated(visitor)? else {
+            return Ok(None);
+        };
+        if let Some(accumulator) = validated.accumulator {
+            self.cache_validated_pq_journal(accumulator)?;
+        }
+        Ok(Some(validated.header))
+    }
+
+    fn cache_validated_pq_journal(&self, validated: PqJournalAccumulator) -> Result<()> {
+        // A writer may have advanced since the final validation read. Share
+        // its namespace lock and never replace a newer continuation with the
+        // snapshot just visited. No lock is held across arbitrary callbacks.
+        let mut accumulator = self.experimental_pq_journal.lock().unwrap();
+        if self.experimental_pq_cf.get_bytes((0, [0; 48]))?.as_ref() == Some(&validated.metadata) {
+            *accumulator = Some(validated);
+        }
+        Ok(())
+    }
+
+    // Append already holds the journal namespace lock and must call this
+    // non-publishing helper, rather than recursively locking via the visitor.
+    fn visit_experimental_pq_journal_validated(
+        &self,
+        mut visitor: impl FnMut(&[u8; 53], &[u8]) -> Result<()>,
+    ) -> Result<Option<ValidatedPqJournal>> {
         let Some(metadata) = self.experimental_pq_cf.get_bytes((0, [0; 48]))? else {
             return Ok(None);
         };
@@ -1649,14 +1700,24 @@ impl Blockstore {
         if replayed != length
             || final_observed != length
             || replay_hasher.finalize() != metadata[77..125]
-            || final_hasher.finalize() != metadata[77..125]
+            || final_hasher.clone().finalize() != metadata[77..125]
             || self.experimental_pq_cf.get_bytes((0, [0; 48]))?.as_deref() != Some(&metadata)
         {
             return Err(BlockstoreError::InvalidShredData(
                 "PQ journal changed during replay".into(),
             ));
         }
-        Ok(Some(header))
+        // The legacy 002 checksum binds its old body length into the prefix;
+        // it is not a continuation of the append-only 003 checksum domain.
+        // Preserve that migration path without caching an incompatible state.
+        let accumulator = (&metadata[..8] == b"PQJNL003").then_some(PqJournalAccumulator {
+            metadata,
+            hasher: final_hasher,
+        });
+        Ok(Some(ValidatedPqJournal {
+            header,
+            accumulator,
+        }))
     }
 
     /// Scan only declared keys in the exact slot-zero chunk namespace. Foreign
@@ -1667,6 +1728,8 @@ impl Blockstore {
         length: u64,
         mut visitor: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<u64> {
+        #[cfg(test)]
+        PQ_JOURNAL_SCAN_PASSES.with(|passes| passes.set(passes.get() + 1));
         let mut first = [0; 48];
         first[..8].copy_from_slice(&1u64.to_be_bytes());
         first[47] = 1;

@@ -265,6 +265,13 @@ impl HashRefresher {
         })
     }
 
+    fn available(&self, now: Instant) -> Result<Option<Hash>> {
+        // Return only owned data. In particular, an empty snapshot must not
+        // retain the read guard while the caller sleeps or waits for a writer.
+        let state = self.latest.read().unwrap();
+        state.available(now)
+    }
+
     fn stop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
@@ -375,6 +382,9 @@ struct Counts {
     latency_millis_total: u64,
     latency_millis_max: u64,
     latency_buckets: [u64; 32],
+    // All finalized observations, including errors; 10ms bins below 60s plus overflow.
+    // Empty before the first observation. This is independent of ID event sampling.
+    latency_fine_10ms_buckets: Vec<u64>,
 }
 impl Counts {
     fn finalized(&mut self, milliseconds: u64, success: bool) {
@@ -389,6 +399,12 @@ impl Counts {
             .unwrap_or(31)
             .min(31);
         self.latency_buckets[bucket] = self.latency_buckets[bucket].saturating_add(1);
+        if self.latency_fine_10ms_buckets.is_empty() {
+            self.latency_fine_10ms_buckets.resize(6001, 0);
+        }
+        let fine_bucket = usize::try_from(milliseconds / 10).unwrap_or(6000).min(6000);
+        self.latency_fine_10ms_buckets[fine_bucket] =
+            self.latency_fine_10ms_buckets[fine_bucket].saturating_add(1);
     }
 }
 
@@ -1122,7 +1138,7 @@ fn run_mode(spec: SoakSpec, pipelined: bool) -> Result<Value> {
     let mut refresh_failed_at: Option<Instant> = None;
     let operation = (|| -> Result<()> {
         loop {
-            if let Err(error) = refresher.latest.read().unwrap().available(Instant::now()) {
+            if let Err(error) = refresher.available(Instant::now()) {
                 let reason = format!("{error:#}");
                 refresh_failure.get_or_insert_with(|| reason.clone());
                 refresh_failed_at.get_or_insert_with(Instant::now);
@@ -1398,7 +1414,7 @@ fn run_mode(spec: SoakSpec, pipelined: bool) -> Result<Value> {
             }
             // Status reconciliation can take time. Re-read the selection at
             // the signing boundary instead of retaining the turn's old hash.
-            let hash = match refresher.latest.read().unwrap().available(Instant::now()) {
+            let hash = match refresher.available(Instant::now()) {
                 Ok(Some(hash)) => hash,
                 Ok(None) => {
                     thread::sleep(Duration::from_millis(1));
@@ -1551,6 +1567,7 @@ fn run_mode(spec: SoakSpec, pipelined: bool) -> Result<Value> {
     let result = json!({"actual_agave_rpc":true,"actual_bank_svm":true,"source_id":spec.source_id,"requested_continuous_seconds":spec.duration_seconds,"elapsed_including_drain_seconds":elapsed,"started_unix_ms":started_ms,"completed_unix_ms":wall_ms(),"counts":totals,"onchain_success_tps_including_drain":totals.finalized_success as f64/elapsed,"pending":pending.len(),"outstanding_bound":spec.max_outstanding,"maximum_outstanding_observed":max_pending,"last_counter_exclusive":next_counter,"first_admission_unix_ms":first_admitted_ms,"last_admission_unix_ms":last_admitted_ms,"admission_span_seconds_monotonic":first_admitted_elapsed.map(|first|last_admitted_elapsed-first),"largest_admission_gap_ms":largest_admission_gap_ms,"system_recipient_deltas":system_delta,"token_recipient_deltas":token_delta,"balances_before":before,"balances_after":after,"all_validator_recipient_balances_match":all_balances_match,"finalized_observation_sha384":hex(&last_hash.finalize()),"id_sample_stride":spec.id_sample_stride,"events_file":events_path,"minutes_file":minute_path,"minute_summaries":minute_summaries,"failure":failure,"wallet_indices":spec.wallet_indices,"recipients":recipients,"token_recipients":token_recipients,"phases":spec.phases});
     let mut result = result;
     result["generator_version"] = json!(7);
+    result["signature_work"] = serde_json::to_value(agave_pq_crypto::observability::snapshot())?;
     result["latest_blockhash_selection"] = refresher.latest.read().unwrap().metrics();
     result["blockhash_refresh_failure"] = json!(refresh_failure);
     result["rpc_transport_retry_metrics"] = rpc.retry_statistics();
@@ -1575,6 +1592,67 @@ mod tests {
     use super::*;
 
     type HashSweepFixture = (Vec<Result<Option<FinalizedHash>>>, Vec<Vec<Vec<u8>>>);
+
+    #[test]
+    fn fine_latency_boundaries_include_errors_and_overflow() {
+        let mut counts = Counts::default();
+        for (i, ms) in [0, 9, 10, 59_999, 60_000, u64::MAX].into_iter().enumerate() {
+            counts.finalized(ms, i % 2 == 0);
+        }
+        assert_eq!(counts.latency_fine_10ms_buckets.len(), 6001);
+        assert_eq!(counts.latency_fine_10ms_buckets[0], 2);
+        assert_eq!(counts.latency_fine_10ms_buckets[1], 1);
+        assert_eq!(counts.latency_fine_10ms_buckets[5999], 1);
+        assert_eq!(counts.latency_fine_10ms_buckets[6000], 2);
+        assert_eq!(counts.latency_fine_10ms_buckets.iter().sum::<u64>(), 6);
+        assert_eq!((counts.finalized_success, counts.finalized_error), (3, 3));
+        assert_eq!(counts.latency_millis_max, u64::MAX);
+    }
+
+    #[test]
+    fn fine_latency_minute_histograms_merge_to_total_without_sample_bias() {
+        let mut total = Counts::default();
+        let mut merged = vec![0u64; 6001];
+        for minute in 0..3u64 {
+            let mut part = Counts::default();
+            for counter in 0..257u64 {
+                let ms = (counter * 263 + minute * 10) % 70_000;
+                let success = counter % 17 != 0;
+                total.finalized(ms, success);
+                part.finalized(ms, success);
+            }
+            for (sum, value) in merged.iter_mut().zip(part.latency_fine_10ms_buckets) {
+                *sum += value;
+            }
+        }
+        assert_eq!(merged, total.latency_fine_10ms_buckets);
+        assert_eq!(merged.iter().sum::<u64>(), 771);
+        assert_eq!(total.finalized_success + total.finalized_error, 771);
+    }
+
+    #[test]
+    fn fine_latency_default_and_serialized_counts_preserve_legacy_fields() {
+        let mut counts = Counts::default();
+        assert!(
+            serde_json::to_value(&counts).unwrap()["latency_fine_10ms_buckets"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        counts.finalized(1234, true);
+        let encoded = serde_json::to_value(&counts).unwrap();
+        assert_eq!(
+            encoded["latency_fine_10ms_buckets"]
+                .as_array()
+                .unwrap()
+                .len(),
+            6001
+        );
+        assert_eq!(encoded["latency_fine_10ms_buckets"][123], 1);
+        assert_eq!(encoded["latency_millis_total"], 1234);
+        assert_eq!(encoded["latency_millis_max"], 1234);
+        assert_eq!(encoded["latency_buckets"].as_array().unwrap().len(), 32);
+    }
 
     fn hash_reply(height: u64, slot: u64, hash: Hash) -> Value {
         json!({"jsonrpc":"2.0","id":1,"result":{"context":{"slot":slot},
@@ -1795,6 +1873,54 @@ mod tests {
             latest.apply(results, Instant::now());
             assert!(latest.available(Instant::now()).is_err());
         }
+    }
+
+    #[test]
+    fn finalized_hash_empty_snapshot_releases_read_guard_before_waiting_for_writer() {
+        let refresher = HashRefresher {
+            latest: Arc::new(RwLock::new(LatestFinalizedHash::new(8))),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        };
+        let now = Instant::now();
+        // Exact old call shape is the negative control: its temporary read
+        // guard lives through the None arm and excludes the refresh writer.
+        match refresher.latest.read().unwrap().available(now) {
+            Ok(None) => assert!(refresher.latest.try_write().is_err()),
+            _ => panic!("fresh selection must be empty"),
+        }
+        let expected = Hash::new_unique();
+        let shared = Arc::clone(&refresher.latest);
+        let (release, waiting) = bounded::<()>(1);
+        let (applied, completed) = bounded::<()>(1);
+        let worker = thread::spawn(move || {
+            waiting.recv().unwrap();
+            let replies = (0..8)
+                .map(|endpoint| {
+                    Ok(Some(
+                        finalized_hash_response(hash_reply(500, 700, expected), endpoint).unwrap(),
+                    ))
+                })
+                .collect();
+            shared.write().unwrap().apply(replies, Instant::now());
+            applied.send(()).unwrap();
+        });
+        // This is the production accessor and exact None-arm wait pattern.
+        // A retained guard would prevent the worker ACK until this arm ends.
+        match refresher.available(now) {
+            Ok(None) => {
+                release.send(()).unwrap();
+                completed.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            _ => panic!("fresh selection must be empty"),
+        }
+        worker.join().unwrap();
+        assert_eq!(refresher.available(Instant::now()).unwrap(), Some(expected));
+        let state = refresher.latest.read().unwrap();
+        assert_eq!(state.successful_sweeps, 1);
+        assert_eq!(state.valid_endpoint_results, 8);
+        assert_eq!(state.selected.as_ref().unwrap().endpoint, 0);
+        assert_eq!(state.requests_per_endpoint, vec![1; 8]);
     }
 
     #[test]

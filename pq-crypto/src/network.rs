@@ -6,7 +6,7 @@ use {
     crate::crypto::{Domain, FalconKeypair, FalconPublicKey, FalconSignature, hash_commitment},
     rayon::prelude::*,
     reed_solomon_erasure::galois_8::ReedSolomon,
-    std::collections::BTreeMap,
+    std::{collections::BTreeMap, sync::Arc},
 };
 
 pub type Commitment = [u8; 48];
@@ -17,6 +17,8 @@ pub const MAX_CANDIDATE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CANDIDATE_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_BATCHES: usize = 1024;
 pub const MAX_AUTHENTICATION_BATCH: usize = 128;
+/// Maximum new erasure batches recovered by one incremental-prefix poll.
+pub const MAX_PREFIX_BATCHES_PER_CALL: usize = 8;
 const PROTOCOL_VERSION: u16 = 1;
 const METADATA_BYTES: usize = 2 + 8 + 8 + 48 + 48 + 4 + 48 + 2 + 2 + 4 + 8 + 48;
 
@@ -750,6 +752,9 @@ struct ReceivedBatch {
     metadata: BatchMetadata,
     signature: FalconSignature,
     shards: Vec<Option<Vec<u8>>>,
+    // Set only after full RS/codeword, Merkle-root and padding verification.
+    // Metadata and authenticated shard bytes cannot subsequently be replaced.
+    verified_payload: Option<Arc<[u8]>>,
 }
 /// Authentication evidence for one unchanged shred and exact chain/leader key.
 /// The original arrival order is applied serially after bounded parallel work.
@@ -775,6 +780,10 @@ pub struct VerifiedCandidate {
     payload: Vec<u8>,
 }
 impl VerifiedCandidate {
+    /// Borrowed capability binding check; this does not authenticate raw input.
+    pub fn is_bound_to(&self, chain: &[u8; 32], leader: &FalconPublicKey) -> bool {
+        self.chain == *chain && self.leader == *leader
+    }
     pub fn marker(&self) -> &FinalMarker {
         &self.marker
     }
@@ -797,6 +806,43 @@ impl VerifiedCandidate {
         Ok((self.marker, self.shreds, self.payload))
     }
 }
+/// Authenticated bytes from one newly available batch in the contiguous prefix
+/// starting at batch zero. This is NOT a complete candidate or finality token:
+/// the signed terminal extent and whole-payload block hash remain unchecked.
+/// Private fields prevent replacing the chain, role, context or payload.
+#[derive(Clone)]
+pub struct VerifiedBatchPrefix {
+    chain: [u8; 32],
+    leader: FalconPublicKey,
+    metadata: BatchMetadata,
+    payload: Arc<[u8]>,
+    payload_offset: u64,
+}
+impl VerifiedBatchPrefix {
+    pub fn context(&self) -> &BatchContext {
+        &self.metadata.context
+    }
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+    /// Batch metadata commitment, not the still-unknown final block hash.
+    pub fn commitment(&self) -> Commitment {
+        self.metadata.commitment()
+    }
+    pub fn payload_offset(&self) -> u64 {
+        self.payload_offset
+    }
+    pub fn into_parts(
+        self,
+        chain: &[u8; 32],
+        leader: &FalconPublicKey,
+    ) -> Result<(BatchMetadata, Arc<[u8]>, u64), NetworkError> {
+        if self.chain != *chain || self.leader != *leader {
+            return Err(NetworkError::Context);
+        }
+        Ok((self.metadata, self.payload, self.payload_offset))
+    }
+}
 /// Buffers only independently authenticated material, within a fixed candidate budget.
 pub struct CandidateAssembler {
     chain: [u8; 32],
@@ -809,6 +855,9 @@ pub struct CandidateAssembler {
     buffered: usize,
     allocated: usize,
     accepted: Vec<AuthenticatedShred>,
+    prefix_next: u32,
+    prefix_previous: Commitment,
+    prefix_payload_bytes: usize,
 }
 impl CandidateAssembler {
     pub fn new(
@@ -830,6 +879,9 @@ impl CandidateAssembler {
             buffered: 0,
             allocated: 0,
             accepted: Vec::new(),
+            prefix_next: 0,
+            prefix_previous: [0; 48],
+            prefix_payload_bytes: 0,
         }
     }
     pub fn insert(&mut self, shred: AuthenticatedShred) -> Result<bool, NetworkError> {
@@ -1036,6 +1088,7 @@ impl CandidateAssembler {
                     usize::from(shred.metadata.data_shards)
                         + usize::from(shred.metadata.parity_shards)
                 ],
+                verified_payload: None,
             });
         self.buffered += shred.payload.len();
         self.allocated += allocation;
@@ -1045,6 +1098,80 @@ impl CandidateAssembler {
     }
     pub fn buffered_bytes(&self) -> usize {
         self.allocated
+    }
+    /// Recover and authenticate only NEW contiguous batches, starting at zero.
+    /// A missing batch or insufficient shards stops the poll without skipping.
+    /// Every returned batch has passed the same complete codeword/Merkle/padding
+    /// checks as terminal reconstruction. Per-call work is capped; call again
+    /// to drain a larger already-buffered prefix. Errors do not advance the
+    /// cursor or publish any capabilities from this call.
+    ///
+    /// Raw witnesses remain intact. The immutable recovered bytes are shared
+    /// with terminal assembly, which still verifies the signed terminal header,
+    /// exact extent and complete-payload commitment before minting a candidate.
+    pub fn take_verified_prefix(&mut self) -> Result<Vec<VerifiedBatchPrefix>, NetworkError> {
+        let mut next = self.prefix_next;
+        let mut previous = self.prefix_previous;
+        let mut bytes = self.prefix_payload_bytes;
+        let mut allocation = 0usize;
+        let mut prefixes = Vec::new();
+        for _ in 0..MAX_PREFIX_BATCHES_PER_CALL {
+            let Some(batch) = self.batches.get(&next) else {
+                break;
+            };
+            if batch.metadata.context.previous != previous {
+                return Err(NetworkError::Context);
+            }
+            if batch.shards.iter().filter(|shard| shard.is_some()).count()
+                < usize::from(batch.metadata.data_shards)
+            {
+                break;
+            }
+            let offset = bytes;
+            bytes = bytes
+                .checked_add(batch.metadata.payload_bytes as usize)
+                .filter(|&bytes| bytes <= MAX_CANDIDATE_BYTES)
+                .ok_or(NetworkError::Bounds)?;
+            // Count the additional shared allocation, including a conservative
+            // allowance for Arc header/alignment. The map/shard storage is
+            // already included by insert_authenticated.
+            let added = if batch.verified_payload.is_none() {
+                (batch.metadata.payload_bytes as usize)
+                    .checked_add(64)
+                    .ok_or(NetworkError::Bounds)?
+            } else {
+                0
+            };
+            allocation = allocation.checked_add(added).ok_or(NetworkError::Bounds)?;
+            if self.allocated.saturating_add(allocation) > MAX_CANDIDATE_BUFFER_BYTES {
+                return Err(NetworkError::Bounds);
+            }
+            let payload = match &batch.verified_payload {
+                Some(payload) => payload.clone(),
+                None => Arc::from(recover_batch(batch)?),
+            };
+            previous = batch.metadata.commitment();
+            prefixes.push(VerifiedBatchPrefix {
+                chain: self.chain,
+                leader: self.leader.clone(),
+                metadata: batch.metadata.clone(),
+                payload,
+                payload_offset: offset as u64,
+            });
+            next = next.checked_add(1).ok_or(NetworkError::Bounds)?;
+        }
+        // Commit only after this bounded poll has authenticated every output.
+        for prefix in &prefixes {
+            self.batches
+                .get_mut(&prefix.metadata.context.batch_index)
+                .unwrap()
+                .verified_payload = Some(prefix.payload.clone());
+        }
+        self.allocated += allocation;
+        self.prefix_next = next;
+        self.prefix_previous = previous;
+        self.prefix_payload_bytes = bytes;
+        Ok(prefixes)
     }
     pub fn finish(&self, marker: &FinalMarker) -> Result<Vec<u8>, NetworkError> {
         self.verify_terminal_header(marker)?;
@@ -1187,7 +1314,10 @@ impl CandidateAssembler {
         }
         let recovered = batches
             .par_iter()
-            .map(|batch| recover_batch(batch))
+            .map(|batch| match &batch.verified_payload {
+                Some(payload) => Ok(payload.clone()),
+                None => recover_batch(batch).map(Arc::from),
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let mut payload = Vec::with_capacity(bytes);
         for batch in recovered {
@@ -1352,6 +1482,279 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prefix_batches(
+        chain: &[u8; 32],
+        key: &FalconKeypair,
+        count: usize,
+    ) -> (Vec<SignedBatch>, Vec<u8>) {
+        let mut previous = [0; 48];
+        let mut payload = Vec::new();
+        let mut batches = Vec::new();
+        for index in 0..count {
+            let bytes = vec![(index % 251) as u8; 8000];
+            let batch =
+                SignedBatch::build(chain, key, context(index as u32, previous), &bytes, 4, 4)
+                    .unwrap();
+            previous = batch.commitment();
+            payload.extend_from_slice(&bytes);
+            batches.push(batch);
+        }
+        (batches, payload)
+    }
+
+    fn prefix_receiver(chain: [u8; 32], key: &FalconKeypair) -> CandidateAssembler {
+        CandidateAssembler::new(chain, key.public_key(), 3, 42, [7; 48], [9; 48])
+    }
+
+    #[test]
+    fn verified_prefix_requires_contiguous_complete_batches_and_preserves_full_finish() {
+        let chain = [0xf1; 32];
+        let key = FalconKeypair::generate();
+        let (batches, payload) = prefix_batches(&chain, &key, 3);
+        let marker = FinalMarker::build(&chain, &key, &batches, &payload).unwrap();
+        let mut receiver = prefix_receiver(chain, &key);
+        // A complete future batch never allows skipping batch zero or one.
+        for &index in &[0, 2, 4, 6] {
+            receiver.insert(batches[2].shreds[index].clone()).unwrap();
+        }
+        assert!(receiver.take_verified_prefix().unwrap().is_empty());
+        for &index in &[0, 2, 4] {
+            receiver.insert(batches[0].shreds[index].clone()).unwrap();
+        }
+        assert!(receiver.take_verified_prefix().unwrap().is_empty());
+        receiver.insert(batches[0].shreds[6].clone()).unwrap();
+        let first = receiver.take_verified_prefix().unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].context(), &batches[0].metadata.context);
+        assert_eq!(first[0].payload(), &payload[..8000]);
+        assert_eq!(first[0].commitment(), batches[0].commitment());
+        assert_eq!(first[0].payload_offset(), 0);
+        assert!(receiver.take_verified_prefix().unwrap().is_empty());
+        for &index in &[0, 2, 4, 6] {
+            receiver.insert(batches[1].shreds[index].clone()).unwrap();
+        }
+        let later = receiver.take_verified_prefix().unwrap();
+        assert_eq!(later.len(), 2);
+        for (index, prefix) in later.iter().enumerate() {
+            let batch = index + 1;
+            assert_eq!(prefix.context(), &batches[batch].metadata.context);
+            assert_eq!(prefix.payload_offset(), (batch * 8000) as u64);
+            assert_eq!(prefix.payload(), &payload[batch * 8000..(batch + 1) * 8000]);
+        }
+        let before = receiver.buffered_bytes();
+        assert!(receiver.take_verified_prefix().unwrap().is_empty());
+        assert_eq!(receiver.buffered_bytes(), before);
+        // The cached bytes are shared, immutable, authenticated reconstruction.
+        assert!(Arc::ptr_eq(
+            &first[0].payload,
+            receiver.batches[&0].verified_payload.as_ref().unwrap()
+        ));
+        assert_eq!(receiver.finish(&marker).unwrap(), payload);
+        let remote = receiver.finish_verified(marker.clone()).unwrap();
+        assert!(remote.is_bound_to(&chain, &key.public_key()));
+        assert!(!remote.is_bound_to(&[0xfa; 32], &key.public_key()));
+        assert!(!remote.is_bound_to(&chain, &FalconKeypair::generate().public_key()));
+        assert_eq!(remote.marker().encode(), marker.encode());
+        assert_eq!(remote.payload(), payload);
+        assert_eq!(remote.shreds().len(), 12);
+        // Independent old whole-candidate path reconstructs the same witnesses.
+        let mut whole = prefix_receiver(chain, &key);
+        for batch in &batches {
+            for &index in &[0, 2, 4, 6] {
+                whole.insert(batch.shreds[index].clone()).unwrap();
+            }
+        }
+        assert_eq!(whole.finish_verified(marker).unwrap().payload(), payload);
+    }
+
+    #[test]
+    fn verified_prefix_binds_chain_key_epoch_parent_candidate_and_previous() {
+        let chain = [0xf2; 32];
+        let key = FalconKeypair::generate();
+        let (batches, _) = prefix_batches(&chain, &key, 1);
+        let mut receiver = prefix_receiver(chain, &key);
+        for shred in batches[0].shreds.iter().take(4) {
+            receiver.insert(shred.clone()).unwrap();
+        }
+        let prefix = receiver.take_verified_prefix().unwrap().pop().unwrap();
+        assert!(matches!(
+            prefix.clone().into_parts(&[0xf3; 32], &key.public_key()),
+            Err(NetworkError::Context)
+        ));
+        assert!(matches!(
+            prefix
+                .clone()
+                .into_parts(&chain, &FalconKeypair::generate().public_key()),
+            Err(NetworkError::Context)
+        ));
+        let (metadata, bytes, offset) = prefix.into_parts(&chain, &key.public_key()).unwrap();
+        assert_eq!(metadata, batches[0].metadata);
+        assert_eq!(bytes.as_ref(), &[0; 8000]);
+        assert_eq!(offset, 0);
+        for changed in 0..4 {
+            let mut ctx = context(0, [0; 48]);
+            match changed {
+                0 => ctx.leader_epoch += 1,
+                1 => ctx.slot += 1,
+                2 => ctx.candidate[47] ^= 1,
+                _ => ctx.parent[47] ^= 1,
+            }
+            let batch = SignedBatch::build(&chain, &key, ctx, &[1; 8000], 4, 4).unwrap();
+            let mut receiver = prefix_receiver(chain, &key);
+            assert_eq!(
+                receiver.insert(batch.shreds[0].clone()),
+                Err(NetworkError::Context)
+            );
+            assert!(receiver.take_verified_prefix().unwrap().is_empty());
+        }
+        let wrong_previous =
+            SignedBatch::build(&chain, &key, context(1, [0xaa; 48]), &[3; 8000], 4, 4).unwrap();
+        let mut receiver = prefix_receiver(chain, &key);
+        for batch in [&batches[0], &wrong_previous] {
+            for shred in batch.shreds.iter().take(4) {
+                receiver.insert(shred.clone()).unwrap();
+            }
+        }
+        assert!(matches!(
+            receiver.take_verified_prefix(),
+            Err(NetworkError::Context)
+        ));
+        // Failure after a good batch does not advance or leak a partial result.
+        assert_eq!(receiver.prefix_next, 0);
+        assert!(receiver.batches[&0].verified_payload.is_none());
+    }
+
+    #[test]
+    fn verified_prefix_rejects_leader_signed_invalid_rs_and_nonzero_padding() {
+        let chain = [0xf4; 32];
+        let key = FalconKeypair::generate();
+        for bad_padding in [false, true] {
+            let payload = [1; 7];
+            let mut prepared = PreparedBatch::prepare(&payload, 4, 4).unwrap();
+            if bad_padding {
+                prepared.shards[3][1] = 9;
+                ReedSolomon::new(4, 4)
+                    .unwrap()
+                    .encode(&mut prepared.shards)
+                    .unwrap();
+            } else {
+                prepared.shards[4][0] ^= 1;
+            }
+            prepared.tree = merkle_tree(
+                prepared
+                    .shards
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| leaf_hash(i as u16, i >= 4, p))
+                    .collect(),
+            );
+            let batch = prepared.seal(&chain, &key, context(0, [0; 48])).unwrap();
+            for all_shards in [false, true] {
+                let mut receiver = prefix_receiver(chain, &key);
+                for shred in batch.shreds.iter().take(if all_shards { 8 } else { 4 }) {
+                    // Every signature and inclusion proof is genuinely valid.
+                    shred.verify(&chain, &key.public_key()).unwrap();
+                    receiver.insert(shred.clone()).unwrap();
+                }
+                let error = receiver.take_verified_prefix().err().unwrap();
+                assert_eq!(
+                    error,
+                    if bad_padding {
+                        NetworkError::Extent
+                    } else {
+                        NetworkError::Erasure
+                    }
+                );
+                assert_eq!(receiver.prefix_next, 0);
+                assert!(receiver.batches[&0].verified_payload.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn verified_prefix_never_bypasses_terminal_signature_extent_or_extra_batches() {
+        let chain = [0xf5; 32];
+        let key = FalconKeypair::generate();
+        let (batches, payload) = prefix_batches(&chain, &key, 2);
+        let marker = FinalMarker::build(&chain, &key, &batches, &payload).unwrap();
+        let mut receiver = prefix_receiver(chain, &key);
+        for batch in &batches {
+            for shred in batch.shreds.iter().take(4) {
+                receiver.insert(shred.clone()).unwrap();
+            }
+        }
+        let prefix = receiver.take_verified_prefix().unwrap();
+        assert_eq!(prefix.len(), 2);
+        let mut bad_extent = marker.clone();
+        bad_extent.total_payload_bytes -= 1;
+        bad_extent.signature = key
+            .sign(&chain, Domain::LeaderBatch, &bad_extent.sign_bytes())
+            .unwrap();
+        assert_eq!(receiver.finish(&bad_extent), Err(NetworkError::Extent));
+        let mut bad_signature = marker.clone();
+        bad_signature.signature = batches[0].shreds[0].signature.clone();
+        assert_eq!(
+            receiver.finish(&bad_signature),
+            Err(NetworkError::Signature)
+        );
+        let short = FinalMarker::build(&chain, &key, &batches[..1], &payload[..8000]).unwrap();
+        assert_eq!(receiver.finish(&short), Err(NetworkError::Extent));
+        let mut missing = marker.clone();
+        missing.terminal_batch = 2;
+        missing.signature = key
+            .sign(&chain, Domain::LeaderBatch, &missing.sign_bytes())
+            .unwrap();
+        assert_eq!(receiver.finish(&missing), Err(NetworkError::Incomplete));
+        assert_eq!(receiver.finish_verified(marker).unwrap().payload(), payload);
+        // Prefix exposes no FinalMarker or conversion to VerifiedCandidate.
+        assert_eq!(prefix[1].context().batch_index, 1);
+    }
+
+    #[test]
+    fn verified_prefix_poll_is_bounded_and_late_shreds_still_authenticate() {
+        let chain = [0xf6; 32];
+        let key = FalconKeypair::generate();
+        let (batches, payload) = prefix_batches(&chain, &key, MAX_PREFIX_BATCHES_PER_CALL + 2);
+        let marker = FinalMarker::build(&chain, &key, &batches, &payload).unwrap();
+        let mut receiver = prefix_receiver(chain, &key);
+        for batch in &batches {
+            for shred in batch.shreds.iter().take(4) {
+                receiver.insert(shred.clone()).unwrap();
+            }
+        }
+        assert_eq!(
+            receiver.take_verified_prefix().unwrap().len(),
+            MAX_PREFIX_BATCHES_PER_CALL
+        );
+        assert_eq!(receiver.take_verified_prefix().unwrap().len(), 2);
+        assert!(receiver.take_verified_prefix().unwrap().is_empty());
+        let mut corrupt = batches[0].shreds[4].clone();
+        corrupt.payload[0] ^= 1;
+        assert_eq!(receiver.insert(corrupt), Err(NetworkError::MerkleProof));
+        for shred in batches[0].shreds.iter().skip(4) {
+            receiver.insert(shred.clone()).unwrap();
+        }
+        assert_eq!(receiver.finish_verified(marker).unwrap().payload(), payload);
+    }
+
+    #[test]
+    fn verified_prefix_cache_allocation_budget_refuses_before_advancing() {
+        let chain = [0xf7; 32];
+        let key = FalconKeypair::generate();
+        let (batches, _) = prefix_batches(&chain, &key, 1);
+        let mut receiver = prefix_receiver(chain, &key);
+        for shred in batches[0].shreds.iter().take(4) {
+            receiver.insert(shred.clone()).unwrap();
+        }
+        receiver.allocated = MAX_CANDIDATE_BUFFER_BYTES - 8000 - 63;
+        assert!(matches!(
+            receiver.take_verified_prefix(),
+            Err(NetworkError::Bounds)
+        ));
+        assert_eq!(receiver.prefix_next, 0);
+        assert!(receiver.batches[&0].verified_payload.is_none());
+    }
 
     #[test]
     fn direct_shred_append_matches_legacy_data_parity_and_preserves_invalid_prefix() {

@@ -2,6 +2,143 @@
 
 The experimental Agave validator executes transactions in its native Bank/SVM and AccountsDB. Quantumglow and the durable Ax signer remain on one coordinator. Bounded workers perform production, received-candidate reconstruction/execution, ordered body persistence, witness publication and ordered native promotion/archive.
 
+## Incremental entry mode
+
+`entry_streaming=true` enables version-two entry production. The local
+`entry_block_time_ms` budget defaults to 200 ms and
+`entry_batch_coalesce_ms` defaults to 50 ms. These production-policy knobs do
+not rewrite the immutable Quantumglow epoch's `block_time_ms` or its recovery
+binding. There is no additional post-block pacing interval in this mode.
+
+A bounded feed supplies immutable transaction entries to one native Bank. Its
+existing native executor schedules independent transactions in parallel. A
+separate bounded codec worker prepares erasure/Merkle batches, signs and sends
+them while later entries execute. The codec owns the pending buffer and
+flushes whole entries at 128 KiB or 50 ms after its oldest completed native
+chunk. Its timer runs independently while a subsequent native chunk executes.
+A newly completed chunk receives bounded batch credit before the codec seals
+an older size-triggered batch, so later native execution can overlap that
+batch's erasure coding, signing and output queue wait. Credit accounting includes
+both held batches. The codec holds at most two 128 KiB payload chunks, in
+addition to the existing bounded channels and the canonical complete payload.
+The deadline does not preempt an unfinished native execution chunk; codec
+CPU scheduling, signing and bounded transport backpressure can delay delivery.
+`pq_stream_batch.completed_to_codec_start_us` records the actual wait from
+the oldest completed native chunk until codec work begins, including any
+coalescing and codec backpressure. Receivers authenticate contiguous batches and
+execute them incrementally into one private Bank. The full authenticated
+terminal binds every batch and the complete payload before freeze and consensus
+validation. Certification promotes that same frozen Bank without another SVM
+pass or a full account copy. Abandoned speculative work can be retried under
+fork or capacity pressure.
+
+The candidate ID now binds chain, epoch, slot and parent independently of the
+still-growing payload. A synced begin record burns that local signing slot
+before any DATA can escape. A crash with only a begin record never authorizes
+re-signing a replacement stream. Before sending a terminal, one synced write
+stores the exact completed witness, including batch boundaries and randomized
+signatures. Recovery retransmits those exact bytes and still performs ordinary
+authenticated native replay. Version-one history remains readable. Deploy this
+wire change to every experimental validator together; an old binary cannot
+replay new version-two payloads.
+
+### S3 catch-up controls
+
+The S3 candidate adds an optional local `production_start_gate_path`. While its
+marker is absent, the node continues authenticated receive, native validation,
+repair, consensus, archival and exact completed-witness retransmission, but
+does not feed or start a local producer or claim a new stream. The gate polls
+at most once per 300 ms while closed and latches open for that process after
+reading the exact private marker. It performs no filesystem checks after
+opening. It does not pause the consensus clock or extend the finite Ax epoch.
+A partial local stream remains burned; opening the gate cannot authorize
+replacement bytes for its slot.
+
+A fully authenticated received terminal held by incremental execution now
+contributes its exact missing parent to repair planning. Prefix data alone
+does not request that parent. The held child is not fetched again while its
+authenticated terminal is already owned locally. Repair still supplies the
+ordinary native parent capability; it does not authorize a different parent,
+skip authentication, or promote a speculative Bank. Idle streams made obsolete
+by certified ancestry are retired; an active worker keeps ownership until its
+result is consumed and checked.
+
+Before a new local Ax release, the coordinator reserves at least the maximum
+4,096-byte evidence wire against the consensus evidence cap.
+An already retained exact message or a pruned input needs no additional pool
+space. Otherwise insufficient space defers the exact durable Broadcast intent
+without reconciling or burning its Ax role. Broadcasts keep FIFO order while a
+bounded pass over the original pending remainder can still service causal
+repair, parent readiness and finalization. Root compaction can then free pool
+space for a later retry. A capacity-refused peer input leaves no new slot or
+journal record. This is backpressure, not a general future-evidence eviction
+policy or a guarantee that every hostile backlog can make progress. These S3
+receiver, startup-gate, repair-ordering and capacity regressions have passed
+locally. Cluster acceptance is pending. The separate outbound retained-wire
+budget remains bounded and is not covered by this pool reservation.
+
+The S5 candidate raises the retained consensus evidence cap from 64 MiB to
+1 GiB, retaining the same authentication, first-vote, equivocation, local
+reservation and peer-refusal rules. No evidence is evicted to make room. With
+the current 65,536-slot Ax profile and full 20-node inclusion proofs, pool
+accounting is 2,037 bytes for a block-bearing WOTS vote or approval and 1,061
+bytes for a zero-message role. Across eight members and 3,328 retained slots,
+the ordinary notar-vote, notar-approval and final-vote combination accounts for
+about 130.4 MiB. Even the conservative sum of all 13 role ordinals, ignoring
+their mutual exclusions, accounts for about 573.2 MiB for that finite backlog.
+These are evidence accounting estimates, not total process memory bounds or
+an observed pool census. The larger fixed cap does not guarantee arbitrary
+epoch or hostile-history catch-up: if causally needed evidence cannot fit,
+progress can still depend on an already retained certificate and exact body
+repair advancing the finalized anchor. The independent outbound retained-wire
+budget remains 64 MiB, with 512 repair-evidence IDs per peer. The S5 retained-state
+run did not converge before its controlled stop; no pilot or main traffic was
+admitted. S6 admitted no benchmark traffic either: retained-state recovery
+was stopped by a controller process-match error when a read-only repair
+helper used the validator's config and ledger paths. That failure is not a
+performance result.
+
+The S6 candidate separates the 32 retained full repair bodies from up to 4,096
+authenticated discarded-body descriptors. A descriptor retains only its exact
+block hash, candidate, parent, slot and service tier; it is neither a native
+Bank nor permission to execute. Inline descriptor keys and values occupy less
+than 1 MiB at the limit, with map allocation overhead additional. The existing
+certificate-tier then oldest-slot retention policy also bounds this metadata.
+
+While a descriptor's exact native parent is unavailable, every repair-planning
+source and direct request admission suppresses that already-known descendant
+body and removes its stale queued request. One pass over the descriptor links
+requests their missing parents instead. Once the parent Bank or exact private
+native capability is installed, the body becomes eligible for ordinary fetch
+and full authentication again. This avoids repeatedly reconstructing a body
+only to discard it before its parent can execute. Descriptor compaction shares
+ancestry suffix results with the same authenticated slot/parent predicate,
+rather than walking the full chain separately from every retained link.
+
+Status `repair.frontier` reports the full hash and priority slot/tier of the
+oldest request by service priority, plus the oldest waiting and discarded-body
+hash/parent/actual-slot links. Priority slots are scheduling hints, not proof of
+a block's actual slot. These diagnostics scan only the bounded repair maps,
+not the consensus pool. Authentication, exact parent/state checks, consensus
+finality and signer durability are unchanged. The independent 128-request,
+body-byte and transport queues still bound service; this change does not
+guarantee arbitrary hostile-history catch-up or establish cluster performance.
+
+The `replay-slot-stats`, `shred_insert_is_full` and
+`event_handler_slot_tracking` measurements have PQ-native emitters tagged
+`pipeline=pq`. Their scope tags distinguish native candidate execution,
+authenticated witness completion and consensus observations. Missing stock
+PoH/fetch stages and unobserved lifecycle offsets are omitted. Additional
+`pq_slot_lifecycle` and `pq_stream_batch` measurements retain full commitment
+identities as fields and actual event/phase timings. Local publication denotes
+coordinator publication, not acknowledgement from every peer; `root_published`
+follows archive completion and is distinct from protocol finality.
+
+This remains the experimental Quantumglow/PQ transport path using native
+Agave Bank/SVM execution, rather than the stock PoH/TVU/Turbine pipeline. The historical
+version-one pipeline and benchmark descriptions below apply when incremental
+entry mode is disabled.
+
 Main30 retains the private frozen-parent and same-leader computation overlap introduced through Main24, and additionally removes redundant input/wire copies, offloads one exact journal append behind an ACK barrier, indexes finalized membership, avoids unused prepared-candidate snapshots, and moves bounded incoming shred/evidence authentication to the existing workers. One thread-local public-signature canonical parser entry avoids exact repeated parse work. Consensus/admission/action effects remain ordered; these changes introduce neither another SVM loop nor a full account-state copy. The [implementation and remaining limits](native-overlap-main24-to30.md) distinguish each release and its durability gates. The [R30 matched, pressure and sustained points](../results/optimized-native-agave/profiling/pilot-r-main30-accepted-hour/README.md) and the [same-Main30 ordinary reference](../results/optimized-native-agave/profiling/ordinary-main30-vs-pq-r30/README.md) passed their complete acceptance workflows; their configured targets, durations and evidence scopes differ.
 
 ```mermaid

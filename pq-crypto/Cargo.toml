@@ -7,6 +7,7 @@ rust-version = { workspace = true }
 publish = false
 
 [dependencies]
+libc = { workspace = true }
 hkdf = "0.12.4"
 openssl = { workspace = true }
 pqcrypto-falcon = { version = "=0.4.1", features = ["avx2"] }

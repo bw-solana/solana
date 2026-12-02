@@ -11,6 +11,9 @@ pub(super) const MAX_STREAMING_CANDIDATES: usize = 4;
 pub(super) const MAX_STREAM_EVENTS: usize = MAX_BLOCK_BYTES.div_ceil(128 * 1024) + 1;
 pub(super) const MAX_STREAM_FRAMES: usize = MAX_BLOCK_BYTES.div_ceil(2048) + 1;
 
+#[path = "experimental_pq_entry_stream.rs"]
+pub(super) mod entry_stream;
+
 pub(super) struct Worker<J, O> {
     requests: Option<Sender<J>>,
     results: Receiver<Result<O>>,
@@ -18,7 +21,10 @@ pub(super) struct Worker<J, O> {
     pub busy: bool,
 }
 impl<J: Send + 'static, O: Send + 'static> Worker<J, O> {
-    fn new(name: &str, execute: impl Fn(J) -> Result<O> + Send + 'static) -> Result<Self> {
+    pub(super) fn new(
+        name: &str,
+        execute: impl Fn(J) -> Result<O> + Send + 'static,
+    ) -> Result<Self> {
         let (requests, incoming) = bounded(1);
         let (outgoing, results) = bounded(1);
         let thread = thread::Builder::new().name(name.into()).spawn(move || {
@@ -101,6 +107,7 @@ pub(super) struct PqPipeline {
     // Reserved at dispatch, before any asynchronous signing intent can escape.
     // ParentReady cannot retarget this slot while its result is outstanding.
     pub producer_reservation: Option<Production>,
+    pub entry_feed: Option<entry_stream::EntryFeed>,
     pub producer_parent_sender: Sender<PrivateProducerParent>,
     pub producer_parent_receiver: Receiver<PrivateProducerParent>,
     // One extra reference to the existing producer reservation, not another Bank.
@@ -118,7 +125,7 @@ pub(super) struct PqPipeline {
     pub private_parents: BTreeMap<Commitment, PrivateNativeParent>,
     pub pending_candidates: VecDeque<CandidateOutput>,
     pub candidate_body: Worker<CandidateBodyJob, CandidateBodyOutput>,
-    pub reconstruction: Worker<ReconstructionJob, VerifiedCandidate>,
+    pub reconstruction: Worker<ReconstructionJob, (VerifiedCandidate, u64)>,
     pub archive: Worker<FinalizationJob, FinalizationOutput>,
     pub publisher: Worker<PublicationJob, PublicationOutput>,
     pub journal: Worker<JournalJob, JournalAck>,
@@ -163,6 +170,7 @@ impl PqPipeline {
         Ok(Self {
             producer: Worker::new("agavePqProduce", ProducerJob::execute)?,
             producer_reservation: None,
+            entry_feed: None,
             producer_parent_sender,
             producer_parent_receiver,
             private_producer_parent: None,
@@ -181,15 +189,16 @@ impl PqPipeline {
                 let candidate = job
                     .authentication_pool
                     .install(|| job.assembler.finish_verified(job.marker))?;
+                let reconstruction_us = elapsed_us(started);
                 info!(
                     "PQ pipeline stage=reconstruction_ready slot={} reconstruction_us={} \
                      payload_candidate={} block_commitment={}",
                     candidate.marker().slot,
-                    elapsed_us(started),
+                    reconstruction_us,
                     encode_hex(&candidate.marker().candidate),
                     encode_hex(&candidate.marker().block_commitment)
                 );
-                Ok(candidate)
+                Ok((candidate, reconstruction_us))
             })?,
             archive: Worker::new("agavePqArchive", FinalizationJob::execute)?,
             publisher: Worker::new("agavePqPublish", PublicationJob::execute)?,
@@ -539,6 +548,7 @@ pub(super) struct PublicationJob {
     pub verified: VerifiedCandidate,
     pub witness: BlockWitness,
     pub blockstore: Arc<Blockstore>,
+    pub body_already_durable: bool,
 }
 pub(super) struct PublicationOutput {
     pub verified: VerifiedCandidate,
@@ -547,6 +557,20 @@ pub(super) struct PublicationOutput {
 }
 impl PublicationJob {
     fn execute(self) -> Result<PublicationOutput> {
+        if self.body_already_durable {
+            // Set only by the entry producer after its atomic complete-witness
+            // sync. Local observation and its QG WAL gates still run on owner.
+            info!(
+                "PQ phases stage=publisher slot={} encode_us=0 slot_intent_wal_us=0 body_wal_us=0 \
+                 already_durable=true total_us=0",
+                self.witness.marker.slot
+            );
+            return Ok(PublicationOutput {
+                verified: self.verified,
+                witness: self.witness,
+                block_wal_us: 0,
+            });
+        }
         let started = Instant::now();
         let bytes = self.witness.encode()?;
         let encode_us = elapsed_us(started);
@@ -591,8 +615,13 @@ pub(super) struct ProducerJob {
     pub fixed_payload: Option<Vec<u8>>,
     pub queued_at: Instant,
     pub prepared: Option<PreparedProposal>,
+    pub entry_receiver: Option<Receiver<entry_stream::Entries>>,
     #[cfg(test)]
     pub intent_gate: Option<ArchiveGate>,
+    #[cfg(test)]
+    pub entry_chunk_gate: Option<ArchiveGate>,
+    #[cfg(test)]
+    pub entry_first_seal_gate: Option<ArchiveGate>,
 }
 pub(super) struct ProducerOutput {
     pub production: Production,
@@ -603,6 +632,7 @@ pub(super) struct ProducerOutput {
     pub witness: BlockWitness,
     pub rejected: Vec<Commitment>,
     pub selected_ids: BTreeSet<Commitment>,
+    pub body_already_durable: bool,
 }
 // This worker receives no signing key, Blockstore, stream sender or consensus
 // machine. Its only writes are to its isolated private native Bank.
@@ -935,6 +965,9 @@ impl PreparationJob {
 
 impl ProducerJob {
     fn execute(mut self) -> Result<ProducerOutput> {
+        if self.public.entry_streaming && self.fixed_payload.is_none() {
+            return entry_stream::execute(self);
+        }
         let production = self.production;
         info!(
             "PQ pipeline stage=producer_started slot={} queue_wait_us={}",
@@ -1216,6 +1249,24 @@ impl ProducerJob {
                 production.next, rejection_reasons
             );
         }
+        crate::experimental_pq_metrics::native_complete_whole(
+            crate::experimental_pq_metrics::Context {
+                slot: production.next,
+                block: Some(marker.block_commitment),
+                candidate: Some(marker.candidate),
+                parent: Some(production.parent),
+                role: "producer",
+            },
+            crate::experimental_pq_metrics::NativeStats {
+                transactions: selected_count as u64,
+                payload_bytes: payload.len() as u64,
+                total_us: preparation_us.saturating_add(elapsed_us(sealing_started)),
+                private_child_us,
+                native_execute_us: execution.timings.native_us,
+                bridge_us: execution.timings.bridge_us,
+                freeze_us,
+            },
+        );
         info!(
             "PQ pipeline stage=producer_ready slot={} elapsed_us={}",
             production.next,
@@ -1230,6 +1281,7 @@ impl ProducerJob {
             witness,
             rejected,
             selected_ids,
+            body_already_durable: false,
         })
     }
 }
