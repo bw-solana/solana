@@ -36,6 +36,7 @@ clap = { workspace = true }
 console = { workspace = true }
 crossbeam-channel = { workspace = true }
 fd-lock = { workspace = true }
+getrandom = { version = "0.4.3", features = ["sys_rng"] }
 indicatif = { workspace = true }
 itertools = { workspace = true }
 jemallocator = { workspace = true }
@@ -45,6 +46,7 @@ jsonrpc-derive = { workspace = true }
 jsonrpc-ipc-server = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
+ml-dsa = { workspace = true, features = ["rand_core", "zeroize"] }
 num_cpus = { workspace = true }
 qualifier_attr = { workspace = true }
 rand = { workspace = true }
@@ -84,11 +86,13 @@ solana-rpc-client = { workspace = true }
 solana-rpc-client-api = { workspace = true }
 solana-runtime = { workspace = true }
 solana-sdk-ids = { workspace = true }
+solana-sha256-hasher = { workspace = true, features = ["sha2"] }
 solana-send-transaction-service = { workspace = true }
 solana-signer = { workspace = true }
 solana-storage-bigtable = { workspace = true }
 solana-streamer = { workspace = true }
 solana-system-interface = { workspace = true }
+solana-transaction = { workspace = true, features = ["wincode"] }
 solana-test-validator = { workspace = true }
 solana-turbine = { workspace = true }
 solana-unified-scheduler-pool = { workspace = true }
@@ -97,6 +101,7 @@ solana-version = { workspace = true }
 solana-vote-program = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+wincode = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 caps = { workspace = true }

@@ -580,6 +580,7 @@ impl From<&solana_message::VersionedMessage> for UiRawMessage {
             VersionedMessage::Legacy(message) => UiRawMessage::from(message),
             VersionedMessage::V0(message) => UiRawMessage::from(message),
             VersionedMessage::V1(message) => UiRawMessage::from(message),
+            VersionedMessage::V2(message) => UiRawMessage::from(message.as_v1()),
         }
     }
 }

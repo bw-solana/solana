@@ -1063,6 +1063,7 @@ pub mod tests {
                     VersionedMessage::Legacy(message) => &mut message.instructions,
                     VersionedMessage::V0(message) => &mut message.instructions,
                     VersionedMessage::V1(message) => &mut message.instructions,
+                    VersionedMessage::V2(_) => unreachable!(),
                 };
                 instructions[0].program_id_index = u8::MAX;
             }

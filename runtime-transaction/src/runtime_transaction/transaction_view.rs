@@ -16,7 +16,7 @@ use {
         VersionedMessage,
         compiled_instruction::CompiledInstruction,
         v0::{LoadedAddresses, LoadedMessage, MessageAddressTableLookup},
-        v1,
+        v1, v2,
     },
     solana_pubkey::Pubkey,
     solana_svm_transaction::svm_message::SVMMessage,
@@ -65,7 +65,9 @@ where
 
     let message_hash = match message_hash {
         MessageHash::Precomputed(hash) => hash,
-        MessageHash::Compute => VersionedMessage::hash_raw_message(transaction.message_data()),
+        MessageHash::Compute => transaction
+            .v2_message_hash()
+            .unwrap_or_else(|| VersionedMessage::hash_raw_message(transaction.message_data())),
     };
     let InstructionMeta {
         precompile_signature_details,
@@ -153,21 +155,29 @@ fn to_versioned_transaction<D: AsRef<[u8]>>(
                 })
                 .collect(),
         }),
-        TransactionVersion::V1 => {
-            let config_view = view.transaction_config().expect("V1 must have config_view");
+        TransactionVersion::V1 | TransactionVersion::V2 => {
+            let config_view = view.transaction_config().expect("message has config");
             let config = solana_message::v1::TransactionConfig {
                 priority_fee: config_view.priority_fee_lamports(),
                 compute_unit_limit: config_view.compute_unit_limit(),
                 loaded_accounts_data_size_limit: config_view.loaded_accounts_data_size_limit(),
                 heap_size: config_view.requested_heap_size(),
             };
-            VersionedMessage::V1(solana_message::v1::Message {
+            let message = v1::Message {
                 header,
                 config,
                 lifetime_specifier: recent_blockhash,
                 account_keys: static_account_keys,
                 instructions,
-            })
+            };
+            if let Some(record) = view.typed_signer_data() {
+                return VersionedTransaction::from_v2_with_hash(
+                    v2::Message::new(message),
+                    v2::TypedSigner::from_wire(record).expect("validated typed signer"),
+                    view.v2_message_hash().expect("v2 message hash"),
+                );
+            }
+            VersionedMessage::V1(message)
         }
     };
 
@@ -264,6 +274,16 @@ impl<D: AsRef<[u8]>> TransactionWithMeta for RuntimeTransaction<ResolvedTransact
                 message: Cow::Owned(message),
                 is_writable_account_cache,
             }),
+            VersionedMessage::V2(message) => {
+                let (message, authorization) = message.into_parts();
+                SanitizedMessage::V2(
+                    v1::CachedMessage {
+                        message: Cow::Owned(message),
+                        is_writable_account_cache,
+                    },
+                    authorization,
+                )
+            }
         };
 
         // SAFETY:

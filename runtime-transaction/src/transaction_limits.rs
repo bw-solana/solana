@@ -5,7 +5,7 @@ use {
     agave_transaction_view::transaction_config_view::TransactionConfigView,
     ahash::AHashSet,
     solana_compute_budget::compute_budget_limits::{MAX_HEAP_FRAME_BYTES, MIN_HEAP_FRAME_BYTES},
-    solana_message::{AccountKeys, v1},
+    solana_message::{AccountKeys, v1, v2},
     solana_pubkey::Pubkey,
     solana_svm_transaction::svm_transaction::SVMStaticTransaction,
     solana_transaction::versioned::TransactionVersion,
@@ -67,6 +67,7 @@ fn validate_transaction_size(
             MAX_LEGACY_AND_V0_TRANSACTION_SIZE
         }
         TransactionVersion::Number(1) => v1::MAX_TRANSACTION_SIZE,
+        TransactionVersion::Number(2) => v2::MAX_TRANSACTION_SIZE,
         TransactionVersion::Number(_) => return Err(TransactionError::SanitizeFailure),
     };
     if serialized_size > max_transaction_size as u64 {
@@ -81,6 +82,7 @@ fn validate_transaction_count_limits(
     let (max_signatures, max_accounts) = match transaction.version() {
         TransactionVersion::Legacy(_) | TransactionVersion::Number(0) => (None, None),
         TransactionVersion::Number(1) => (Some(MAX_V1_SIGNATURES), Some(MAX_V1_ACCOUNTS)),
+        TransactionVersion::Number(2) => (None, Some(MAX_V1_ACCOUNTS)),
         TransactionVersion::Number(_) => return Err(TransactionError::SanitizeFailure),
     };
     if max_signatures.is_some_and(|max| transaction.signatures().len() > max)
@@ -176,6 +178,7 @@ mod tests {
                 instructions,
                 config: v1::TransactionConfig::default(),
             }),
+            TransactionVersion::V2 => unreachable!(),
         };
         VersionedTransaction {
             signatures: vec![Signature::default()],
@@ -216,6 +219,7 @@ mod tests {
                 }
                 VersionedMessage::V0(message) => message.account_keys[1] = message.account_keys[0],
                 VersionedMessage::V1(message) => message.account_keys[1] = message.account_keys[0],
+                VersionedMessage::V2(_) => unreachable!(),
             }
 
             let bytes = wincode::serialize(&tx).unwrap();
@@ -323,6 +327,7 @@ mod tests {
                 let tx = transaction(version, vec![instruction(accounts, 0); instructions]);
                 // V1 cannot encode more than 255 accounts per instruction.
                 match version {
+                    TransactionVersion::V2 => unreachable!(),
                     TransactionVersion::V1 if accounts > 255 => {}
                     TransactionVersion::Legacy
                     | TransactionVersion::V0

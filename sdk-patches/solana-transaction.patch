@@ -1,0 +1,330 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index f4b8332..13b11d6 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -75,6 +75,7 @@ verify = [
+     "solana-signature/verify",
+ ]
+ wincode = [
++    "solana-message/blake3",
+     "dep:solana-signer",
+     "dep:wincode",
+     "solana-short-vec/wincode",
+diff --git a/src/sanitized.rs b/src/sanitized.rs
+index 2187b09..fd37fb3 100644
+--- a/src/sanitized.rs
++++ b/src/sanitized.rs
+@@ -7,7 +7,7 @@ use {
+         legacy,
+         v0::{self, LoadedAddresses},
+         v1::{self, CachedMessage},
+-        AddressLoader, LegacyMessage, SanitizedMessage, SanitizedVersionedMessage,
++        v2, AddressLoader, LegacyMessage, SanitizedMessage, SanitizedVersionedMessage,
+         VersionedMessage,
+     },
+     solana_signature::Signature,
+@@ -82,6 +82,13 @@ impl SanitizedTransaction {
+             VersionedMessage::V1(message) => {
+                 SanitizedMessage::V1(CachedMessage::new(message, reserved_account_keys))
+             }
++            VersionedMessage::V2(message) => {
++                let (message, authorization) = message.into_parts();
++                SanitizedMessage::V2(
++                    CachedMessage::new(message, reserved_account_keys),
++                    authorization,
++                )
++            }
+         };
+ 
+         Ok(Self {
+@@ -218,6 +225,20 @@ impl SanitizedTransaction {
+                 message: VersionedMessage::V1(v1::Message::clone(&sanitized_msg.message)),
+                 signatures,
+             },
++            SanitizedMessage::V2(sanitized_msg, authorization) => {
++                let message = v2::Message::new(v1::Message::clone(&sanitized_msg.message));
++                match authorization {
++                    Some((signer, hash)) => VersionedTransaction::from_v2_with_hash(
++                        message,
++                        signer.clone(),
++                        hash.clone(),
++                    ),
++                    None => VersionedTransaction {
++                        message: VersionedMessage::V2(message),
++                        signatures,
++                    },
++                }
++            }
+         }
+     }
+ 
+@@ -256,7 +277,9 @@ impl SanitizedTransaction {
+     /// Return the list of addresses loaded from on-chain address lookup tables
+     pub fn get_loaded_addresses(&self) -> LoadedAddresses {
+         match &self.message {
+-            SanitizedMessage::Legacy(_) | SanitizedMessage::V1(_) => LoadedAddresses::default(),
++            SanitizedMessage::Legacy(_) | SanitizedMessage::V1(_) | SanitizedMessage::V2(_, _) => {
++                LoadedAddresses::default()
++            }
+             SanitizedMessage::V0(message) => LoadedAddresses::clone(&message.loaded_addresses),
+         }
+     }
+@@ -268,12 +291,16 @@ impl SanitizedTransaction {
+             SanitizedMessage::Legacy(legacy_message) => legacy_message.message.serialize(),
+             SanitizedMessage::V0(loaded_msg) => loaded_msg.message.serialize(),
+             SanitizedMessage::V1(cached_msg) => cached_msg.message.serialize(),
++            SanitizedMessage::V2(_, _) => unreachable!(),
+         }
+     }
+ 
+     #[cfg(feature = "verify")]
+     /// Verify the transaction signatures
+     pub fn verify(&self) -> TransactionResult<()> {
++        if matches!(self.message, SanitizedMessage::V2(_, _)) {
++            return Err(TransactionError::SignatureFailure);
++        }
+         let message_bytes = self.message_data();
+         crate::verify_signatures(
+             &self.signatures,
+diff --git a/src/versioned/mod.rs b/src/versioned/mod.rs
+index 444f4bd..d2c0399 100644
+--- a/src/versioned/mod.rs
++++ b/src/versioned/mod.rs
+@@ -6,7 +6,7 @@ use {
+     crate::Transaction,
+     alloc::{vec, vec::Vec},
+     core::cmp::Ordering,
+-    solana_message::{inline_nonce::is_advance_nonce_instruction_data, VersionedMessage},
++    solana_message::{inline_nonce::is_advance_nonce_instruction_data, v2, VersionedMessage},
+     solana_sanitize::SanitizeError,
+     solana_sdk_ids::system_program,
+     solana_signature::Signature,
+@@ -78,7 +78,7 @@ impl TransactionVersion {
+ #[cfg_attr(feature = "wincode", derive(UninitBuilder))]
+ #[derive(Debug, PartialEq, Default, Eq, Clone)]
+ pub struct VersionedTransaction {
+-    /// List of signatures
++    /// List of legacy signatures, or the compatibility transaction ID for v2.
+     #[cfg_attr(feature = "serde", serde(with = "short_vec"))]
+     #[cfg_attr(
+         feature = "wincode",
+@@ -187,7 +187,49 @@ impl From<Transaction> for VersionedTransaction {
+     }
+ }
+ 
++/// Encode the v2 message ID for legacy 64-byte transaction ID interfaces.
++pub fn v2_transaction_id(hash: &solana_hash::Hash) -> Signature {
++    let mut id = [0xff; 64];
++    id[..32].copy_from_slice(hash.as_ref());
++    Signature::from(id)
++}
++
+ impl VersionedTransaction {
++    #[cfg(feature = "wincode")]
++    pub fn try_new_v2(
++        message: solana_message::v1::Message,
++        signer: v2::TypedSigner,
++    ) -> Result<Self, SanitizeError> {
++        let unsigned = VersionedMessage::V2(v2::Message::new(message));
++        unsigned.sanitize()?;
++        let hash = unsigned.hash();
++        let VersionedMessage::V2(message) = unsigned else {
++            unreachable!();
++        };
++        let transaction = Self::from_v2_with_hash(message, signer, hash);
++        transaction.sanitize_signatures()?;
++        Ok(transaction)
++    }
++
++    /// Construct from already framed v2 data using its computed message hash.
++    pub fn from_v2_with_hash(
++        message: v2::Message,
++        signer: v2::TypedSigner,
++        hash: solana_hash::Hash,
++    ) -> Self {
++        Self {
++            signatures: vec![v2_transaction_id(&hash)],
++            message: VersionedMessage::V2(message.with_signer(signer, hash)),
++        }
++    }
++
++    pub fn v2_message_hash(&self) -> Option<solana_hash::Hash> {
++        match &self.message {
++            VersionedMessage::V2(message) => message.precomputed_hash(),
++            _ => None,
++        }
++    }
++
+     /// Creates an unsigned transaction with [`Signature::default`] for each required signer.
+     pub fn new_unsigned(message: VersionedMessage) -> Self {
+         Self {
+@@ -204,6 +246,9 @@ impl VersionedTransaction {
+     /// This checks for default signatures and the signature count; it does not
+     /// verify the signatures.
+     pub fn is_signed(&self) -> bool {
++        if let VersionedMessage::V2(message) = &self.message {
++            return message.typed_signer().is_some() && self.sanitize_signatures().is_ok();
++        }
+         self.signatures.len() == usize::from(self.message.header().num_required_signatures)
+             && self
+                 .signatures
+@@ -232,6 +277,11 @@ impl VersionedTransaction {
+         keypairs: &T,
+         recent_blockhash: solana_hash::Hash,
+     ) -> Result<(), SignerError> {
++        if matches!(self.message, VersionedMessage::V2(_)) {
++            return Err(SignerError::InvalidInput(
++                "use typed v2 signing".to_string(),
++            ));
++        }
+         let num_required_signatures = usize::from(self.message.header().num_required_signatures);
+         let required_signers = self
+             .message
+@@ -274,6 +324,11 @@ impl VersionedTransaction {
+         message: VersionedMessage,
+         keypairs: &T,
+     ) -> Result<Self, SignerError> {
++        if matches!(message, VersionedMessage::V2(_)) {
++            return Err(SignerError::InvalidInput(
++                "use typed v2 signing".to_string(),
++            ));
++        }
+         let static_account_keys = message.static_account_keys();
+         if static_account_keys.len() < message.header().num_required_signatures as usize {
+             return Err(SignerError::InvalidInput("invalid message".to_string()));
+@@ -324,6 +379,17 @@ impl VersionedTransaction {
+     }
+ 
+     pub(crate) fn sanitize_signatures(&self) -> Result<(), SanitizeError> {
++        if let VersionedMessage::V2(message) = &self.message {
++            let (Some(signer), Some(hash)) = (message.typed_signer(), message.precomputed_hash())
++            else {
++                return Err(SanitizeError::InvalidValue);
++            };
++            if message.size() + signer.as_bytes().len() > v2::MAX_TRANSACTION_SIZE
++                || self.signatures.as_slice() != [v2_transaction_id(&hash)]
++            {
++                return Err(SanitizeError::InvalidValue);
++            }
++        }
+         Self::sanitize_signatures_inner(
+             usize::from(self.message.header().num_required_signatures),
+             self.message.static_account_keys().len(),
+@@ -357,6 +423,7 @@ impl VersionedTransaction {
+             VersionedMessage::Legacy(_) => TransactionVersion::LEGACY,
+             VersionedMessage::V0(_) => TransactionVersion::Number(0),
+             VersionedMessage::V1(_) => TransactionVersion::Number(1),
++            VersionedMessage::V2(_) => TransactionVersion::Number(2),
+         }
+     }
+ 
+@@ -376,6 +443,9 @@ impl VersionedTransaction {
+     pub fn verify_and_hash_message(
+         &self,
+     ) -> solana_transaction_error::TransactionResult<solana_hash::Hash> {
++        if matches!(self.message, VersionedMessage::V2(_)) {
++            return Err(solana_transaction_error::TransactionError::SignatureFailure);
++        }
+         self.sanitize()?;
+         let message_bytes = self.message.serialize();
+         crate::verify_signatures(
+@@ -410,7 +480,7 @@ unsafe impl<C: Config> SchemaWrite<C> for VersionedTransaction {
+     #[allow(clippy::arithmetic_side_effects)]
+     #[inline]
+     fn size_of(src: &Self::Src) -> WriteResult<usize> {
+-        match src.message {
++        match &src.message {
+             VersionedMessage::Legacy(_) | VersionedMessage::V0(_) => {
+                 Ok(
+                     <containers::Vec<Signature, ShortU16> as SchemaWrite<C>>::size_of(
+@@ -424,12 +494,20 @@ unsafe impl<C: Config> SchemaWrite<C> for VersionedTransaction {
+                 <VersionedMessage as SchemaWrite<C>>::size_of(&src.message)?
+                     + src.signatures.len() * SIGNATURE_SIZE,
+             ),
++            VersionedMessage::V2(message) => {
++                src.sanitize()
++                    .map_err(|_| wincode::WriteError::Custom("invalid v2 transaction"))?;
++                let signer = message
++                    .typed_signer()
++                    .ok_or(wincode::WriteError::Custom("missing typed signer"))?;
++                Ok(message.size() + signer.as_bytes().len())
++            }
+         }
+     }
+ 
+     #[inline]
+     fn write(mut writer: impl Writer, src: &Self::Src) -> WriteResult<()> {
+-        match src.message {
++        match &src.message {
+             VersionedMessage::Legacy(_) | VersionedMessage::V0(_) => {
+                 // `signatures` are written with `ShortU16Len` length prefix.
+                 <containers::Vec<Signature, ShortU16> as SchemaWrite<C>>::write(
+@@ -446,6 +524,15 @@ unsafe impl<C: Config> SchemaWrite<C> for VersionedTransaction {
+                         .map_err(wincode::WriteError::Io)
+                 }
+             }
++            VersionedMessage::V2(message) => {
++                src.sanitize()
++                    .map_err(|_| wincode::WriteError::Custom("invalid v2 transaction"))?;
++                let signer = message
++                    .typed_signer()
++                    .ok_or(wincode::WriteError::Custom("missing typed signer"))?;
++                <VersionedMessage as SchemaWrite<C>>::write(&mut writer, &src.message)?;
++                Ok(writer.write(signer.as_bytes())?)
++            }
+         }
+     }
+ }
+@@ -515,6 +602,27 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for VersionedTransaction {
+                 signatures,
+                 message,
+             });
++        } else if discriminator == v2::V2_PREFIX {
++            let message = <VersionedMessage as SchemaReadContext<C, _>>::get_with_context(
++                discriminator,
++                reader.by_ref(),
++            )?;
++            message
++                .sanitize()
++                .map_err(|_| ReadError::Custom("invalid v2 message"))?;
++            let hash = message.hash();
++            let VersionedMessage::V2(message) = message else {
++                return Err(ReadError::Custom("invalid message version"));
++            };
++            let scheme = reader.take_byte()?;
++            let signer_size =
++                v2::signer_size(scheme).ok_or(ReadError::Custom("unknown typed signer"))?;
++            if message.size() + signer_size > v2::MAX_TRANSACTION_SIZE {
++                return Err(ReadError::Custom("oversized v2 transaction"));
++            }
++            let signer = v2::TypedSigner::from_parts(scheme, reader.take_scoped(signer_size - 1)?)
++                .ok_or(ReadError::Custom("invalid typed signer"))?;
++            dst.write(Self::from_v2_with_hash(message, signer, hash));
+         } else {
+             return Err(ReadError::Custom("invalid transaction discriminator"));
+         }
+@@ -673,6 +781,7 @@ mod tests {
+             VersionedMessage::Legacy(message) => message.account_keys.clear(),
+             VersionedMessage::V0(message) => message.account_keys.clear(),
+             VersionedMessage::V1(message) => message.account_keys.clear(),
++            VersionedMessage::V2(_) => unreachable!(),
+         }
+         assert_eq!(
+             tx.try_partial_sign(&[&payer], Hash::default()),
+diff --git a/src/versioned/sanitized.rs b/src/versioned/sanitized.rs
+index b09f67f..68f8490 100644
+--- a/src/versioned/sanitized.rs
++++ b/src/versioned/sanitized.rs
+@@ -47,6 +47,12 @@ impl SanitizedVersionedTransaction {
+     /// if any signature is invalid.
+     #[cfg(feature = "verify")]
+     pub fn verify_and_hash_message(&self) -> TransactionResult<solana_hash::Hash> {
++        if matches!(
++            self.message.message,
++            solana_message::VersionedMessage::V2(_)
++        ) {
++            return Err(solana_transaction_error::TransactionError::SignatureFailure);
++        }
+         let message_bytes = self.message.message.serialize();
+         crate::verify_signatures(
+             &self.signatures,

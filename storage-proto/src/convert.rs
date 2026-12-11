@@ -8,7 +8,7 @@ use {
         compiled_instruction::CompiledInstruction,
         legacy::Message as LegacyMessage,
         v0::{self, LoadedAddresses, MessageAddressTableLookup},
-        v1,
+        v1, v2,
     },
     solana_pubkey::Pubkey,
     solana_signature::Signature,
@@ -348,6 +348,7 @@ impl From<LegacyMessage> for generated::Message {
             versioned: false,
             address_table_lookups: vec![],
             config: None,
+            typed_signer: vec![],
         }
     }
 }
@@ -374,6 +375,7 @@ impl From<v0::Message> for generated::Message {
                 .map(|lookup| lookup.into())
                 .collect(),
             config: None,
+            typed_signer: vec![],
         }
     }
 }
@@ -401,6 +403,7 @@ impl From<v1::Message> for generated::Message {
                 loaded_accounts_data_size_limit: message.config.loaded_accounts_data_size_limit,
                 heap_size: message.config.heap_size,
             }),
+            typed_signer: vec![],
         }
     }
 }
@@ -411,6 +414,14 @@ impl From<VersionedMessage> for generated::Message {
             VersionedMessage::Legacy(message) => Self::from(message),
             VersionedMessage::V0(message) => Self::from(message),
             VersionedMessage::V1(message) => Self::from(message),
+            VersionedMessage::V2(message) => {
+                let (message, authorization) = message.into_parts();
+                let mut result = Self::from(message);
+                if let Some((signer, _)) = authorization {
+                    result.typed_signer.extend_from_slice(signer.as_bytes());
+                }
+                result
+            }
         }
     }
 }
@@ -432,7 +443,7 @@ impl From<generated::Message> for VersionedMessage {
         // `recent_blockhash` and which have no address table lookups. It has to be checked before
         // `versioned`, which is true for V0 *and* V1 and so cannot tell them apart on its own.
         if let Some(config) = value.config {
-            return Self::V1(v1::Message {
+            let message = v1::Message {
                 header,
                 config: v1::TransactionConfig {
                     priority_fee: config.priority_fee,
@@ -443,7 +454,15 @@ impl From<generated::Message> for VersionedMessage {
                 lifetime_specifier: recent_blockhash,
                 account_keys,
                 instructions,
-            });
+            };
+            if value.typed_signer.is_empty() {
+                return Self::V1(message);
+            }
+            let signer = v2::TypedSigner::from_wire(&value.typed_signer)
+                .expect("valid typed signer in stored transaction");
+            return VersionedTransaction::try_new_v2(message, signer)
+                .expect("valid stored v2 transaction")
+                .message;
         }
 
         let address_table_lookups = value

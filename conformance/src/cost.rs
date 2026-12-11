@@ -48,6 +48,7 @@ fn runtime_transaction_from_proto(
 
     let max_size = match versioned_tx.message {
         VersionedMessage::V1(_) => solana_message::v1::MAX_TRANSACTION_SIZE,
+        VersionedMessage::V2(_) => solana_message::v2::MAX_TRANSACTION_SIZE,
         _ => PACKET_DATA_SIZE,
     } as u64;
     let serialized_size =

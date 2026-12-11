@@ -448,8 +448,6 @@ dependencies = [
 [[package]]
 name = "agave-transaction-view"
 version = "10.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22fa8b40a3761cd849cfe800c59f6413cbb22dcaf506bf3495f6f67acd3a125f"
 dependencies = [
  "solana-hash",
  "solana-message",
@@ -483,6 +481,7 @@ dependencies = [
  "console 0.16.6",
  "crossbeam-channel",
  "fd-lock",
+ "getrandom 0.4.3",
  "indicatif",
  "itertools 0.15.0",
  "jsonrpc-core",
@@ -491,6 +490,7 @@ dependencies = [
  "jsonrpc-ipc-server",
  "libc",
  "log",
+ "ml-dsa",
  "num_cpus",
  "predicates",
  "pretty_assertions",
@@ -533,12 +533,14 @@ dependencies = [
  "solana-runtime",
  "solana-sdk-ids",
  "solana-send-transaction-service",
+ "solana-sha256-hasher",
  "solana-signer",
  "solana-storage-bigtable",
  "solana-streamer",
  "solana-system-interface",
  "solana-test-validator",
  "solana-time-utils",
+ "solana-transaction",
  "solana-turbine",
  "solana-unified-scheduler-pool",
  "solana-validator-exit",
@@ -549,6 +551,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tikv-jemallocator",
  "tokio",
+ "wincode",
 ]
 
 [[package]]
@@ -1500,6 +1503,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdd35008169921d80bc60d3d0ab416eecb028c4cd653352907921d95084790be"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -2314,9 +2318,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.6"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe3e9d21d39e6f39ff46e03d5b621424f88ee23d8a1672c6bfc9ccc7f2da4f6a"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
  "subtle",
@@ -2586,6 +2590,7 @@ dependencies = [
  "const-oid",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -3566,6 +3571,7 @@ version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
+ "ctutils",
  "subtle",
  "typenum",
  "zeroize",
@@ -4625,6 +4631,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml-dsa"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c"
+dependencies = [
+ "crypto-common 0.2.2",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "shake",
+ "signature 3.0.0",
+ "zeroize",
+]
+
+[[package]]
 name = "mockall"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4669,6 +4690,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "module-lattice"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd2d44726fa99101900dbaee1ee3821fecffe3eac435ac75ffa18be3a538e8aa"
+dependencies = [
+ "ctutils",
+ "hybrid-array",
+ "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -9101,8 +9134,6 @@ dependencies = [
 [[package]]
 name = "solana-message"
 version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e850dc12128011de32eaee7628faf59d94d6366ffa25a986714d8449eed65ac5"
 dependencies = [
  "blake3",
  "serde",
@@ -9273,6 +9304,7 @@ dependencies = [
  "caps",
  "libc",
  "log",
+ "ml-dsa",
  "nix 0.32.0",
  "num_cpus",
  "rand 0.9.4",
@@ -9288,6 +9320,7 @@ dependencies = [
  "solana-perf",
  "solana-pubkey 4.4.0",
  "solana-sdk-ids",
+ "solana-sha256-hasher",
  "solana-short-vec",
  "solana-signature",
  "solana-signer",
@@ -10250,6 +10283,7 @@ name = "solana-send-transaction-service"
 version = "5.0.0-alpha.2"
 dependencies = [
  "agave-logger",
+ "blake3",
  "crossbeam-channel",
  "itertools 0.15.0",
  "log",
@@ -10259,6 +10293,7 @@ dependencies = [
  "solana-hash",
  "solana-keypair",
  "solana-measure",
+ "solana-message",
  "solana-metrics",
  "solana-net-utils",
  "solana-nonce",
@@ -10745,8 +10780,6 @@ dependencies = [
 [[package]]
 name = "solana-svm-transaction"
 version = "8.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd7d666492c0930df25d2def2be8e84a5fcd7a65b5ec36f4247f6add6b71ef8b"
 dependencies = [
  "solana-hash",
  "solana-message",
@@ -11118,8 +11151,6 @@ dependencies = [
 [[package]]
 name = "solana-transaction"
 version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "374eb9cc515ba9928405a6e409dc3c7b2d88030f2ed1bd3226bc9b86b9357369"
 dependencies = [
  "serde",
  "serde_derive",
@@ -11804,6 +11835,9 @@ name = "sponge-cursor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "stable_deref_trait"

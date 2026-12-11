@@ -7,7 +7,7 @@ use {
         },
         transaction_with_meta::{StaticTransactionWithMeta, TransactionWithMeta},
     },
-    solana_message::{AddressLoader, TransactionSignatureDetails},
+    solana_message::{AddressLoader, TransactionSignatureDetails, VersionedMessage},
     solana_pubkey::Pubkey,
     solana_svm_transaction::{instruction::SVMInstruction, svm_message::SVMMessage},
     solana_transaction::{
@@ -28,10 +28,14 @@ impl RuntimeTransaction<SanitizedVersionedTransaction> {
             &sanitized_versioned_tx,
             serialized_size,
         )?;
-        if let solana_message::VersionedMessage::V1(message) =
-            &sanitized_versioned_tx.get_message().message
-        {
-            crate::transaction_limits::validate_transaction_config(&message.config)?;
+        match &sanitized_versioned_tx.get_message().message {
+            VersionedMessage::V1(message) => {
+                crate::transaction_limits::validate_transaction_config(&message.config)?;
+            }
+            VersionedMessage::V2(message) => {
+                crate::transaction_limits::validate_transaction_config(&message.as_v1().config)?;
+            }
+            _ => {}
         }
 
         let message_hash = match message_hash {

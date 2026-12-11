@@ -3977,6 +3977,12 @@ impl Bank {
         // If the transaction was sanitized before this bank's epoch,
         // additional checks are necessary.
         if self.epoch() != sanitized_epoch {
+            if transaction.version() == solana_transaction::versioned::TransactionVersion::Number(2)
+                && !self.feature_set.is_active(&feature_set::enable_tx_v2::id())
+            {
+                return Err(TransactionError::SanitizeFailure);
+            }
+
             // Reserved key set may have changed, so we must verify that
             // no writable keys are reserved.
             self.check_reserved_keys(transaction)?;
@@ -5626,6 +5632,12 @@ impl Bank {
     {
         let max_transaction_size = match tx.version() {
             TransactionVersion::V1 => solana_message::v1::MAX_TRANSACTION_SIZE,
+            TransactionVersion::V2 => {
+                if !self.feature_set.is_active(&feature_set::enable_tx_v2::id()) {
+                    return Err(TransactionError::SanitizeFailure);
+                }
+                solana_message::v2::MAX_TRANSACTION_SIZE
+            }
             _ => PACKET_DATA_SIZE,
         };
 
@@ -5669,7 +5681,9 @@ impl Bank {
         view: &SanitizedTransactionView<D>,
     ) -> std::result::Result<(Option<LoadedAddresses>, Slot), AddressLoaderError> {
         match view.version() {
-            TransactionVersion::Legacy | TransactionVersion::V1 => Ok((None, u64::MAX)),
+            TransactionVersion::Legacy | TransactionVersion::V1 | TransactionVersion::V2 => {
+                Ok((None, u64::MAX))
+            }
             TransactionVersion::V0 => self
                 .load_addresses_from_ref(view.address_table_lookup_iter())
                 .map(|(loaded_addresses, deactivation_slot)| {

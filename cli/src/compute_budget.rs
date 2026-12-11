@@ -75,6 +75,9 @@ pub(crate) async fn simulate_and_update_compute_unit_limit(
         return Ok(None);
     }
     let has_compute_unit_limit = match message {
+        VersionedMessage::V2(_) => {
+            return Err("use the typed signer client for v2 transactions".into());
+        }
         VersionedMessage::V1(message) => {
             message.config.compute_unit_limit.is_some()
                 && (compute_unit_price.is_some() || message.config.priority_fee.is_some())
@@ -115,6 +118,7 @@ pub(crate) fn set_compute_unit_limit(
 ) {
     let limit = limit.min(MAX_COMPUTE_UNIT_LIMIT);
     let (instructions, account_keys) = match message {
+        VersionedMessage::V2(_) => return,
         VersionedMessage::Legacy(message) => (&mut message.instructions, &message.account_keys),
         VersionedMessage::V0(message) => (&mut message.instructions, &message.account_keys),
         VersionedMessage::V1(message) => {
@@ -160,7 +164,7 @@ mod tests {
             let (instructions, account_keys) = match message {
                 VersionedMessage::Legacy(message) => (&message.instructions, &message.account_keys),
                 VersionedMessage::V0(message) => (&message.instructions, &message.account_keys),
-                VersionedMessage::V1(_) => unreachable!(),
+                VersionedMessage::V1(_) | VersionedMessage::V2(_) => unreachable!(),
             };
             let index = get_compute_unit_limit_instruction_index(instructions, account_keys)
                 .expect("compute unit limit instruction");
@@ -208,6 +212,7 @@ mod tests {
         for message in &mut messages {
             set_compute_unit_limit(message, u32::MAX, Some(1_000_000));
             let (instructions, account_keys) = match message {
+                VersionedMessage::V2(_) => unreachable!(),
                 VersionedMessage::V1(message) => {
                     assert_eq!(
                         message.config.compute_unit_limit,

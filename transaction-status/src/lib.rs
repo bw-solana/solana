@@ -574,6 +574,7 @@ impl VersionedTransactionWithStatusMeta {
                 parse_v0_message_accounts(&loaded_message)
             }
             VersionedMessage::V1(message) => parse_v1_message_accounts(message),
+            VersionedMessage::V2(message) => parse_v1_message_accounts(message.as_v1()),
         };
 
         Ok(EncodedTransactionWithStatusMeta {
@@ -668,6 +669,9 @@ impl EncodableWithMeta for VersionedTransaction {
                     VersionedMessage::V1(message) => {
                         message.encode(UiTransactionEncoding::JsonParsed)
                     }
+                    VersionedMessage::V2(message) => {
+                        message.as_v1().encode(UiTransactionEncoding::JsonParsed)
+                    }
                 },
             }),
         }
@@ -701,6 +705,9 @@ impl Encodable for VersionedTransaction {
                         }
                         VersionedMessage::V1(message) => {
                             message.encode(UiTransactionEncoding::JsonParsed)
+                        }
+                        VersionedMessage::V2(message) => {
+                            message.as_v1().encode(UiTransactionEncoding::JsonParsed)
                         }
                     },
                 })

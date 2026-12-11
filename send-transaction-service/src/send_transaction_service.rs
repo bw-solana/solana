@@ -9,6 +9,7 @@ use {
     itertools::Itertools,
     log::*,
     solana_hash::Hash,
+    solana_message::v2::V2_PREFIX,
     solana_nonce_account as nonce_account,
     solana_pubkey::Pubkey,
     solana_runtime::{
@@ -63,6 +64,12 @@ pub struct SendTransactionService {
     exit: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum PendingTransactionKey {
+    Signature(Signature),
+    TypedWire(blake3::Hash),
+}
+
 pub struct TransactionInfo {
     pub message_hash: Hash,
     pub signature: Signature,
@@ -108,6 +115,15 @@ impl TransactionInfo {
         self.max_retries
             .or(default_max_retries)
             .map(|max_retries| max_retries.min(service_max_retries))
+    }
+
+    fn pending_key(&self) -> PendingTransactionKey {
+        if self.wire_transaction.first() == Some(&V2_PREFIX) {
+            // Different signatures over the same message share a public transaction ID.
+            PendingTransactionKey::TypedWire(blake3::hash(&self.wire_transaction))
+        } else {
+            PendingTransactionKey::Signature(self.signature)
+        }
     }
 }
 
@@ -196,7 +212,7 @@ impl SendTransactionService {
     fn receive_txn_thread(
         receiver: Receiver<TransactionInfo>,
         tpu_sender: TpuSender,
-        retry_transactions: Arc<Mutex<HashMap<Signature, TransactionInfo>>>,
+        retry_transactions: Arc<Mutex<HashMap<PendingTransactionKey, TransactionInfo>>>,
         Config {
             batch_send_rate_ms,
             batch_size,
@@ -231,13 +247,11 @@ impl SendTransactionService {
                         Err(RecvTimeoutError::Timeout) => {}
                         Ok(transaction_info) => {
                             stats.received_transactions.fetch_add(1, Ordering::Relaxed);
-                            let entry = transactions.entry(transaction_info.signature);
+                            let key = transaction_info.pending_key();
+                            let entry = transactions.entry(key);
                             let mut new_transaction = false;
                             if let Entry::Vacant(_) = entry
-                                && !retry_transactions
-                                    .lock()
-                                    .unwrap()
-                                    .contains_key(&transaction_info.signature)
+                                && !retry_transactions.lock().unwrap().contains_key(&key)
                             {
                                 entry.or_insert(transaction_info);
                                 new_transaction = true;
@@ -268,7 +282,7 @@ impl SendTransactionService {
                             let mut retry_transactions = retry_transactions.lock().unwrap();
                             let mut transactions_to_retry: usize = 0;
                             let mut transactions_added_to_retry = Saturating::<usize>(0);
-                            for (signature, mut transaction_info) in transactions.drain() {
+                            for (key, mut transaction_info) in transactions.drain() {
                                 // drop transactions with 0 max retries
                                 let max_retries = transaction_info
                                     .get_max_retries(default_max_retries, service_max_retries);
@@ -278,7 +292,7 @@ impl SendTransactionService {
                                 transactions_to_retry += 1;
 
                                 let retry_len = retry_transactions.len();
-                                let entry = retry_transactions.entry(signature);
+                                let entry = retry_transactions.entry(key);
                                 if let Entry::Vacant(_) = entry {
                                     if retry_len >= retry_pool_max_size {
                                         break;
@@ -310,7 +324,7 @@ impl SendTransactionService {
     fn retry_thread(
         bank_forks: Arc<RwLock<BankForks>>,
         tpu_sender: TpuSender,
-        retry_transactions: Arc<Mutex<HashMap<Signature, TransactionInfo>>>,
+        retry_transactions: Arc<Mutex<HashMap<PendingTransactionKey, TransactionInfo>>>,
         config: Config,
         stats_report: Arc<SendTransactionServiceStatsReport>,
         exit: Arc<AtomicBool>,
@@ -370,7 +384,7 @@ impl SendTransactionService {
     fn process_transactions(
         working_bank: &Bank,
         root_bank: &Bank,
-        transactions: &mut HashMap<Signature, TransactionInfo>,
+        transactions: &mut HashMap<PendingTransactionKey, TransactionInfo>,
         tpu_sender: &TpuSender,
         &Config {
             retry_rate_ms,
@@ -387,7 +401,8 @@ impl SendTransactionService {
         let mut exceeded_retries_transactions = Vec::new();
         let retry_rate = Duration::from_millis(retry_rate_ms);
 
-        transactions.retain(|signature, transaction_info| {
+        transactions.retain(|key, transaction_info| {
+            let signature = transaction_info.signature;
             if transaction_info.durable_nonce_info.is_some() {
                 stats.nonced_transactions.fetch_add(1, Ordering::Relaxed);
             }
@@ -460,7 +475,7 @@ impl SendTransactionService {
                             transaction_info.retries += 1;
                         }
 
-                        batched_transactions.push(*signature);
+                        batched_transactions.push(*key);
                         transaction_info.last_sent_time = Some(now);
 
                         let max_retries = transaction_info
@@ -468,7 +483,7 @@ impl SendTransactionService {
                         if let Some(max_retries) = max_retries
                             && transaction_info.retries >= max_retries
                         {
-                            exceeded_retries_transactions.push(*signature);
+                            exceeded_retries_transactions.push(*key);
                         }
                     } else if let Some(last) = transaction_info.last_sent_time {
                         result.last_sent_time = Some(
@@ -500,7 +515,7 @@ impl SendTransactionService {
             // Processing the transactions in batch
             let wire_transactions = batched_transactions
                 .iter()
-                .filter_map(|signature| transactions.get(signature))
+                .filter_map(|key| transactions.get(key))
                 .map(|transaction_info| transaction_info.wire_transaction.clone());
 
             let iter = wire_transactions.chunks(batch_size);
@@ -514,9 +529,13 @@ impl SendTransactionService {
         stats
             .transactions_exceeding_max_retries
             .fetch_add(result.max_retries_elapsed, Ordering::Relaxed);
-        for signature in exceeded_retries_transactions {
-            info!("Dropping transaction due to max retries: {signature}");
-            transactions.remove(&signature);
+        for key in exceeded_retries_transactions {
+            if let Some(transaction_info) = transactions.remove(&key) {
+                info!(
+                    "Dropping transaction due to max retries: {}",
+                    transaction_info.signature
+                );
+            }
         }
 
         result
@@ -690,7 +709,7 @@ mod test {
         info!("Expired transactions are dropped...");
         let stats = SendTransactionServiceStats::default();
         transactions.insert(
-            Signature::default(),
+            PendingTransactionKey::Signature(Signature::default()),
             TransactionInfo::new(
                 Hash::default(),
                 Signature::default(),
@@ -728,7 +747,7 @@ mod test {
 
         info!("Rooted transactions are dropped...");
         transactions.insert(
-            rooted_signature,
+            PendingTransactionKey::Signature(rooted_signature),
             TransactionInfo::new(
                 rooted_transaction.message.hash(),
                 rooted_signature,
@@ -759,7 +778,7 @@ mod test {
 
         info!("Failed transactions are dropped...");
         transactions.insert(
-            failed_signature,
+            PendingTransactionKey::Signature(failed_signature),
             TransactionInfo::new(
                 failed_transaction.message.hash(),
                 failed_signature,
@@ -790,7 +809,7 @@ mod test {
 
         info!("Non-rooted transactions are kept...");
         transactions.insert(
-            non_rooted_signature,
+            PendingTransactionKey::Signature(non_rooted_signature),
             TransactionInfo::new(
                 non_rooted_transaction.message.hash(),
                 non_rooted_signature,
@@ -822,7 +841,7 @@ mod test {
 
         info!("Unknown transactions are retried...");
         transactions.insert(
-            Signature::default(),
+            PendingTransactionKey::Signature(Signature::default()),
             TransactionInfo::new(
                 Hash::default(),
                 Signature::default(),
@@ -855,7 +874,7 @@ mod test {
 
         info!("Transactions are only retried until max_retries");
         transactions.insert(
-            Signature::from([1; 64]),
+            PendingTransactionKey::Signature(Signature::from([1; 64])),
             TransactionInfo::new(
                 Hash::default(),
                 Signature::default(),
@@ -868,7 +887,7 @@ mod test {
             ),
         );
         transactions.insert(
-            Signature::from([2; 64]),
+            PendingTransactionKey::Signature(Signature::from([2; 64])),
             TransactionInfo::new(
                 Hash::default(),
                 Signature::default(),
@@ -982,7 +1001,7 @@ mod test {
 
         info!("Rooted durable-nonce transactions are dropped...");
         transactions.insert(
-            rooted_signature,
+            PendingTransactionKey::Signature(rooted_signature),
             TransactionInfo::new(
                 rooted_transaction.message.hash(),
                 rooted_signature,
@@ -1019,7 +1038,7 @@ mod test {
         );
         // Nonce expired case
         transactions.insert(
-            rooted_signature,
+            PendingTransactionKey::Signature(rooted_signature),
             TransactionInfo::new(
                 rooted_transaction.message.hash(),
                 rooted_signature,
@@ -1051,7 +1070,7 @@ mod test {
         // Expired durable-nonce transactions are dropped; nonce has advanced...
         info!("Expired durable-nonce transactions are dropped...");
         transactions.insert(
-            Signature::default(),
+            PendingTransactionKey::Signature(Signature::default()),
             TransactionInfo::new(
                 Hash::default(),
                 Signature::default(),
@@ -1081,7 +1100,7 @@ mod test {
         );
         // ... or last_valid_block_height timeout has passed
         transactions.insert(
-            Signature::default(),
+            PendingTransactionKey::Signature(Signature::default()),
             TransactionInfo::new(
                 Hash::default(),
                 Signature::default(),
@@ -1112,7 +1131,7 @@ mod test {
 
         info!("Failed durable-nonce transactions are dropped...");
         transactions.insert(
-            failed_signature,
+            PendingTransactionKey::Signature(failed_signature),
             TransactionInfo::new(
                 failed_transaction.message.hash(),
                 failed_signature,
@@ -1143,7 +1162,7 @@ mod test {
 
         info!("Non-rooted durable-nonce transactions are kept...");
         transactions.insert(
-            non_rooted_signature,
+            PendingTransactionKey::Signature(non_rooted_signature),
             TransactionInfo::new(
                 non_rooted_transaction.message.hash(),
                 non_rooted_signature,
@@ -1176,7 +1195,7 @@ mod test {
         info!("Unknown durable-nonce transactions are retried until nonce advances...");
         // simulate there was a nonce transaction sent 4 seconds ago (> the retry rate which is 2 seconds)
         transactions.insert(
-            Signature::default(),
+            PendingTransactionKey::Signature(Signature::default()),
             TransactionInfo::new(
                 Hash::default(),
                 Signature::default(),

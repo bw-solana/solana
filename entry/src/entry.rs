@@ -4,7 +4,9 @@
 //! represents an approximate amount of time since the last Entry was created.
 use {
     crate::poh::Poh,
-    agave_transaction_view::transaction_view::UnsanitizedTransactionView,
+    agave_transaction_view::{
+        transaction_version::TransactionVersion, transaction_view::UnsanitizedTransactionView,
+    },
     crossbeam_channel::{Receiver, Sender},
     log::*,
     rayon::{ThreadPool, prelude::*},
@@ -13,6 +15,7 @@ use {
     solana_cost_model::shred_limit::DEFAULT_MAX_DATA_SHREDS_PER_SLOT,
     solana_hash::Hash,
     solana_merkle_tree::MerkleTree,
+    solana_perf::sigverify::verify_typed_transaction_view_signature,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
     solana_signature::Signature,
     solana_transaction::{Transaction, versioned::VersionedTransaction},
@@ -136,47 +139,129 @@ pub struct EntryVerificationData {
     pub num_hashes: u64,
     pub hash: Hash,
     pub num_transactions: usize,
-    pub signatures: Vec<Signature>,
+    commitment: EntryCommitment,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EntryCommitment {
+    Signatures(Vec<Signature>),
+    Mixed(Vec<TransactionLeaf<Signature>>),
+}
+
+impl Default for EntryCommitment {
+    fn default() -> Self {
+        Self::Signatures(Vec::new())
+    }
+}
+
+impl EntryCommitment {
+    fn collect<'a, T>(
+        transactions: &'a [T],
+        has_v2: bool,
+        v2_message_hash: impl Fn(&T) -> Option<Hash>,
+        signatures: impl Fn(&'a T) -> &'a [Signature],
+    ) -> Self {
+        if has_v2 {
+            Self::Mixed(
+                transactions
+                    .iter()
+                    .flat_map(|tx| {
+                        transaction_leaves(v2_message_hash(tx), || signatures(tx).iter().copied())
+                    })
+                    .collect(),
+            )
+        } else {
+            Self::Signatures(
+                transactions
+                    .iter()
+                    .flat_map(|tx| signatures(tx).iter().copied())
+                    .collect(),
+            )
+        }
+    }
+
+    fn hash(&self) -> Hash {
+        match self {
+            Self::Signatures(signatures) => hash_signatures(signatures),
+            Self::Mixed(leaves) => hash_signatures(leaves),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TransactionLeaf<S> {
+    Signature(S),
+    MessageHash(Hash),
+}
+
+impl<S: AsRef<[u8]>> AsRef<[u8]> for TransactionLeaf<S> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Signature(signature) => signature.as_ref(),
+            Self::MessageHash(hash) => hash.as_ref(),
+        }
+    }
+}
+
+fn transaction_leaves<I: Iterator>(
+    message_hash: Option<Hash>,
+    signatures: impl FnOnce() -> I,
+) -> impl Iterator<Item = TransactionLeaf<I::Item>> {
+    let (message_hash, signatures) = match message_hash {
+        Some(hash) => (Some(TransactionLeaf::MessageHash(hash)), None),
+        None => (None, Some(signatures())),
+    };
+    message_hash.into_iter().chain(
+        signatures
+            .into_iter()
+            .flatten()
+            .map(TransactionLeaf::Signature),
+    )
 }
 
 impl From<&Entry> for EntryVerificationData {
     fn from(entry: &Entry) -> Self {
+        let transactions = &entry.transactions;
         Self {
             num_hashes: entry.num_hashes,
             hash: entry.hash,
-            num_transactions: entry.transactions.len(),
-            signatures: entry
-                .transactions
-                .iter()
-                .flat_map(|tx| tx.signatures.iter().copied())
-                .collect(),
+            num_transactions: transactions.len(),
+            commitment: EntryCommitment::collect(
+                transactions,
+                has_v2_transactions(transactions),
+                VersionedTransaction::v2_message_hash,
+                |tx| &tx.signatures,
+            ),
         }
     }
 }
 
 impl<D: AsRef<[u8]>> From<&EntryView<D>> for EntryVerificationData {
     fn from(entry: &EntryView<D>) -> Self {
+        let transactions = &entry.transactions;
+        let has_v2 = transactions
+            .iter()
+            .any(|tx| matches!(tx.version(), TransactionVersion::V2));
         Self {
             num_hashes: entry.num_hashes,
             hash: entry.hash,
-            num_transactions: entry.transactions.len(),
-            signatures: entry
-                .transactions
-                .iter()
-                .flat_map(|tx| tx.signatures().iter().copied())
-                .collect(),
+            num_transactions: transactions.len(),
+            commitment: EntryCommitment::collect(
+                transactions,
+                has_v2,
+                UnsanitizedTransactionView::v2_message_hash,
+                |tx| tx.signatures(),
+            ),
         }
     }
 }
 
 impl EntryVerificationData {
     pub fn verify(&self, start_hash: &Hash) -> bool {
-        let ref_hash = next_hash_with_signatures(
-            start_hash,
-            self.num_hashes,
-            self.num_transactions,
-            &self.signatures,
-        );
+        let ref_hash =
+            next_hash_with_commitment(start_hash, self.num_hashes, self.num_transactions, || {
+                self.commitment.hash()
+            });
         if self.hash != ref_hash {
             warn!(
                 "next_hash is invalid expected: {:?} actual: {:?}",
@@ -237,6 +322,19 @@ struct TxVerificationData<D: AsRef<[u8]>> {
     transaction_view: UnsanitizedTransactionView<D>,
 }
 
+impl<D: AsRef<[u8]>> TxVerificationData<D> {
+    fn verify(&self) -> bool {
+        if matches!(self.transaction_view.version(), TransactionVersion::V2) {
+            return verify_typed_transaction_view_signature(&self.transaction_view);
+        }
+        let message = self.transaction_view.message_data();
+        self.signatures
+            .iter()
+            .zip(&self.signer_pubkeys)
+            .all(|(signature, pubkey)| signature.verify(pubkey.as_ref(), message))
+    }
+}
+
 pub struct UnverifiedSignatures<D: AsRef<[u8]>> {
     signatures: Vec<TxVerificationData<D>>,
 }
@@ -254,17 +352,7 @@ where
     /// Verifies all collected signatures in parallel on the current rayon
     /// thread pool, checking each signature individually.
     pub fn verify(&self) -> Result<()> {
-        let all_valid = self
-            .signatures
-            .par_iter()
-            .flat_map_iter(|tx| {
-                let message = tx.transaction_view.message_data();
-                tx.signatures
-                    .iter()
-                    .zip(tx.signer_pubkeys.iter())
-                    .map(move |(signature, pubkey)| (signature, pubkey, message))
-            })
-            .all(|(signature, pubkey, message)| signature.verify(pubkey.as_ref(), message));
+        let all_valid = self.signatures.par_iter().all(TxVerificationData::verify);
 
         if all_valid {
             Ok(())
@@ -278,17 +366,7 @@ where
     /// [`Self::verify`].
     pub fn verify_single_loop_for_benches(&self) -> Result<()> {
         self.signatures.par_iter().try_for_each(|tx_signatures| {
-            if tx_signatures
-                .signatures
-                .iter()
-                .zip(tx_signatures.signer_pubkeys.iter())
-                .all(|(signature, pubkey)| {
-                    signature.verify(
-                        pubkey.as_ref(),
-                        tx_signatures.transaction_view.message_data(),
-                    )
-                })
-            {
+            if tx_signatures.verify() {
                 Ok(())
             } else {
                 Err(TransactionError::SignatureFailure)
@@ -305,13 +383,7 @@ where
     }
 
     pub fn verify_signatures(&self, index: usize) -> bool {
-        let tx_data = &self.signatures[index];
-        let message = tx_data.transaction_view.message_data();
-        tx_data
-            .signatures
-            .iter()
-            .zip(&tx_data.signer_pubkeys)
-            .all(|(signature, pubkey)| signature.verify(pubkey.as_ref(), message))
+        self.signatures[index].verify()
     }
 }
 
@@ -379,20 +451,31 @@ pub fn hash_signatures(signatures: &[impl AsRef<[u8]>]) -> Hash {
     }
 }
 
-pub fn hash_transactions(transactions: &[VersionedTransaction]) -> Hash {
-    // a hash of a slice of transactions only needs to hash the signatures
-    let signatures: Vec<_> = transactions
-        .iter()
-        .flat_map(|tx| tx.signatures.iter())
-        .collect();
-    hash_signatures(&signatures)
+fn has_v2_transactions(transactions: &[VersionedTransaction]) -> bool {
+    transactions.iter().any(|tx| tx.v2_message_hash().is_some())
 }
 
-fn next_hash_with_signatures(
+pub fn hash_transactions(transactions: &[VersionedTransaction]) -> Hash {
+    if has_v2_transactions(transactions) {
+        let leaves: Vec<_> = transactions
+            .iter()
+            .flat_map(|tx| transaction_leaves(tx.v2_message_hash(), || tx.signatures.iter()))
+            .collect();
+        hash_signatures(&leaves)
+    } else {
+        let signatures: Vec<_> = transactions
+            .iter()
+            .flat_map(|tx| tx.signatures.iter())
+            .collect();
+        hash_signatures(&signatures)
+    }
+}
+
+fn next_hash_with_commitment(
     start_hash: &Hash,
     num_hashes: u64,
     num_transactions: usize,
-    signatures: &[Signature],
+    commitment: impl FnOnce() -> Hash,
 ) -> Hash {
     if num_hashes == 0 && num_transactions == 0 {
         return *start_hash;
@@ -403,23 +486,19 @@ fn next_hash_with_signatures(
     if num_transactions == 0 {
         poh.tick().unwrap().hash
     } else {
-        poh.record(hash_signatures(signatures)).unwrap().hash
+        poh.record(commitment()).unwrap().hash
     }
 }
 
-/// Creates the hash `num_hashes` after `start_hash`. If the transaction contains a signature, the
-/// final hash will be a hash of both the previous ID and the signature.  If num_hashes is zero and
-/// there's no transaction data, start_hash is returned.
+/// Creates the hash `num_hashes` after `start_hash`, committing to the transactions if present.
 pub fn next_hash(
     start_hash: &Hash,
     num_hashes: u64,
     transactions: &[VersionedTransaction],
 ) -> Hash {
-    let signatures: Vec<_> = transactions
-        .iter()
-        .flat_map(|tx| tx.signatures.iter().copied())
-        .collect();
-    next_hash_with_signatures(start_hash, num_hashes, transactions.len(), &signatures)
+    next_hash_with_commitment(start_hash, num_hashes, transactions.len(), || {
+        hash_transactions(transactions)
+    })
 }
 
 pub struct EntryVerificationState {
@@ -459,8 +538,15 @@ where
             if static_account_keys.len() < num_signers {
                 return Err(TransactionError::SanitizeFailure);
             }
-            let signatures = transaction_view.signatures().iter().copied().collect();
-            let signer_pubkeys = static_account_keys[..num_signers].iter().copied().collect();
+            let (signatures, signer_pubkeys) =
+                if matches!(transaction_view.version(), TransactionVersion::V2) {
+                    (SmallVec::new(), SmallVec::new())
+                } else {
+                    (
+                        transaction_view.signatures().iter().copied().collect(),
+                        static_account_keys[..num_signers].iter().copied().collect(),
+                    )
+                };
             let verified_transaction = verify(transaction_view.clone())?;
             unverified_signatures.signatures.push(TxVerificationData {
                 signatures,
@@ -551,7 +637,7 @@ fn verify_entries_cpu_generic(
         num_hashes: 0,
         hash: *start_hash,
         num_transactions: 0,
-        signatures: Vec::new(),
+        commitment: EntryCommitment::default(),
     }];
     let entry_pairs = genesis.par_iter().chain(entries).zip(entries);
     let res = entry_pairs.all(|(x0, x1)| {

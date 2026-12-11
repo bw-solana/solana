@@ -6,6 +6,7 @@ pub mod sigverify;
 #[cfg(feature = "dev-context-only-utils")]
 pub mod test_tx;
 pub mod thread;
+pub mod typed_signer;
 
 #[macro_use]
 extern crate log;

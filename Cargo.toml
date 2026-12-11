@@ -128,6 +128,7 @@ exclude = [
     "dev-bins",
     "programs/sbf",
     "svm/tests/example-programs",
+    "vendor",
 ]
 
 resolver = "2"
@@ -302,6 +303,7 @@ log = "0.4.35"
 lru = "0.19.2"
 lz4 = "1.28.1"
 memmap2 = "0.9.12"
+ml-dsa = { version = "=0.1.2", default-features = false }
 min-max-heap = "1.3.0"
 mockall = "0.15.0"
 modular-bitfield = "0.13.1"
@@ -618,6 +620,10 @@ lto = "fat"
 codegen-units = 1
 
 [patch.crates-io]
+agave-transaction-view = { path = "vendor/agave-transaction-view" }
+solana-message = { path = "vendor/solana-message" }
+solana-svm-transaction = { path = "vendor/solana-svm-transaction" }
+solana-transaction = { path = "vendor/solana-transaction" }
 blstrs = { git = "https://github.com/anza-xyz/blstrs", rev = "a1faffa3420bdaf4102425c43f00cdd815d4f145" }
 # for details, see https://github.com/anza-xyz/crossbeam/commit/5ee1c6ec671d94db14ed9238eb99e59a84555aad
 crossbeam-epoch = { git = "https://github.com/anza-xyz/crossbeam", rev = "5ee1c6ec671d94db14ed9238eb99e59a84555aad" }

@@ -1555,6 +1555,10 @@ pub mod enable_tx_v1 {
     solana_pubkey::declare_id!("txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL");
 }
 
+pub mod enable_tx_v2 {
+    solana_pubkey::declare_id!("2YpGZKbBAohUtSaeTSvisDLTYHSmv5ZY7RXe3VrfKE4Y");
+}
+
 pub mod define_ltds_fee_only_semantics {
     solana_pubkey::declare_id!("LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD");
 }
@@ -2744,6 +2748,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             "SIMD-0392: Relaxation of post-execution min_balance check",
         ),
         (enable_tx_v1::id(), "SIMD-0385: Transaction V1"),
+        (
+            enable_tx_v2::id(),
+            "SIMD-0759: Typed Transaction Signers (local prototype)",
+        ),
         (
             define_ltds_fee_only_semantics::id(),
             "SIMD-0186 Amendment: Define fee-only semantics",

@@ -11,6 +11,7 @@ use {
     agave_snapshots::{paths as snapshot_paths, snapshot_config::SnapshotConfig},
     agave_transaction_view::{
         resolved_transaction_view::ResolvedTransactionView, result::TransactionViewError,
+        transaction_version::TransactionVersion as ViewTransactionVersion,
         transaction_view::SanitizedTransactionView,
     },
     agave_votor_messages::wire::{WireBlockCertMessage, WireCertSignature},
@@ -3801,6 +3802,7 @@ pub mod rpc_full {
                 .map_err(|_| Error::invalid_params("invalid transaction message"))?;
 
             let bank = &*meta.get_bank_with_config(config.unwrap_or_default())?;
+            check_transaction_version(message_view.version(), bank)?;
             let fee = bank.get_fee_for_message_view(&message_view);
             Ok(new_response(bank, fee))
         }
@@ -3849,10 +3851,9 @@ fn rpc_perf_sample_from_perf_sample(slot: u64, sample: PerfSample) -> RpcPerfSam
     }
 }
 
-// Base58 encoding is deprecated, not increased for v1 transactions
+// Base58 encoding is deprecated, so the original size limit also applies to v1/v2.
 const MAX_BASE58_SIZE: usize = 1683; // Golden, bump if PACKET_DATA_SIZE changes
-// Cap base64 based on the largest supported transaction version,
-// which is v1 (4096 bytes).
+// V1 and v2 transactions are capped at 4096 bytes.
 const MAX_BASE64_SIZE: usize = 5464; // ceil(4096 / 3) * 4
 // Legacy/v0 transactions are still capped at PACKET_DATA_SIZE (1232 bytes).
 const MAX_BASE64_LEGACY_SIZE: usize = 1644; // ceil(1232 / 3) * 4
@@ -3930,6 +3931,7 @@ fn resolve_transaction_view<D: AsRef<[u8]>>(
     transaction: SanitizedTransactionView<D>,
     bank: &Bank,
 ) -> Result<RuntimeTransaction<ResolvedTransactionView<D>>> {
+    check_transaction_version(transaction.version(), bank)?;
     let loaded_addresses = bank
         .load_addresses_for_view(&transaction)
         .map(|(loaded_addresses, _deactivation_slot)| loaded_addresses)
@@ -3950,6 +3952,20 @@ fn resolve_transaction_view<D: AsRef<[u8]>>(
         bank.get_reserved_account_keys(),
     )
     .map_err(|err| Error::invalid_params(format!("invalid transaction: {err}")))
+}
+
+fn check_transaction_version(version: ViewTransactionVersion, bank: &Bank) -> Result<()> {
+    if matches!(version, ViewTransactionVersion::V2)
+        && !bank
+            .feature_set
+            .is_active(&agave_feature_set::enable_tx_v2::id())
+    {
+        return Err(Error::invalid_params(format!(
+            "invalid transaction: {}",
+            TransactionError::UnsupportedVersion
+        )));
+    }
+    Ok(())
 }
 
 pub fn create_validator_exit(exit: Arc<AtomicBool>) -> Arc<RwLock<Exit>> {

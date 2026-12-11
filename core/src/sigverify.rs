@@ -7,6 +7,7 @@ use {
         banking_channels::BankingPacketSender, transaction_priority::calculate_priority_from_bytes,
     },
     agave_banking_stage_ingress_types::{BankingPacketBatch, SchedulerPriorityFloor},
+    agave_feature_set::enable_tx_v2,
     agave_wake_channel::{Receiver, RecvError},
     crossbeam_channel::{Sender, TrySendError},
     solana_measure::measure_us,
@@ -196,7 +197,9 @@ impl SigVerifyWorkerPool {
             }
         }
 
-        let (_, verify_time_us) = measure_us!(sigverify::ed25519_verify_serial(&mut batch));
+        let enable_tx_v2 = working_bank.feature_set.is_active(&enable_tx_v2::id());
+        let (_, verify_time_us) =
+            measure_us!(sigverify::verify_packets_serial(&mut batch, enable_tx_v2));
         let num_valid_packets = sigverify::count_valid_packets(std::iter::once(&batch));
         state
             .stats

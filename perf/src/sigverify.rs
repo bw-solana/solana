@@ -2,8 +2,14 @@
 //! By default, signatures are verified in parallel using all available CPU
 //! cores.
 use {
-    crate::packet::{BytesPacket, PacketBatch},
-    agave_transaction_view::transaction_view::SanitizedTransactionView,
+    crate::{
+        packet::{BytesPacket, PacketBatch},
+        typed_signer::verify_ml_dsa_44,
+    },
+    agave_transaction_view::{
+        transaction_version::TransactionVersion,
+        transaction_view::{SanitizedTransactionView, TransactionView, TypedSignerRef},
+    },
     rayon::prelude::*,
 };
 
@@ -14,6 +20,10 @@ pub const VERIFY_PACKET_CHUNK_SIZE: usize = 128;
 /// Caller must do packet.set_discard(true) if this returns false.
 #[must_use]
 fn verify_packet(packet: &mut BytesPacket) -> bool {
+    verify_packet_with_features(packet, false)
+}
+
+fn verify_packet_with_features(packet: &mut BytesPacket, enable_tx_v2: bool) -> bool {
     // If this packet was already marked as discard, drop it
     if packet.meta().discard() {
         return false;
@@ -26,6 +36,9 @@ fn verify_packet(packet: &mut BytesPacket) -> bool {
     let Ok(view) = SanitizedTransactionView::try_new_sanitized(data) else {
         return false;
     };
+    if !enable_tx_v2 && matches!(view.version(), TransactionVersion::V2) {
+        return false;
+    }
     verify_transaction_view_signatures(&view)
 }
 
@@ -34,11 +47,33 @@ fn verify_packet(packet: &mut BytesPacket) -> bool {
 pub fn verify_transaction_view_signatures<D: AsRef<[u8]>>(
     view: &SanitizedTransactionView<D>,
 ) -> bool {
+    if matches!(view.version(), TransactionVersion::V2) {
+        return verify_typed_transaction_view_signature(view);
+    }
     let message = view.message_data();
     view.signatures()
         .iter()
         .zip(view.static_account_keys())
         .all(|(signature, pubkey)| signature.verify(pubkey.as_ref(), message))
+}
+
+/// Verifies the typed signer of a v2 transaction after the caller validates its layout.
+pub fn verify_typed_transaction_view_signature<const SANITIZED: bool, D: AsRef<[u8]>>(
+    view: &TransactionView<SANITIZED, D>,
+) -> bool {
+    let (Some(signer), Some(payer)) = (view.typed_signer(), view.static_account_keys().first())
+    else {
+        return false;
+    };
+    let message = view.message_data();
+    match signer {
+        TypedSignerRef::Ed25519(signature) => signature.verify(payer.as_ref(), message),
+        TypedSignerRef::MlDsa44 {
+            bump,
+            public_key,
+            signature,
+        } => verify_ml_dsa_44(payer, message, bump, public_key, signature),
+    }
 }
 
 pub fn count_packets_in_batches(batches: &[PacketBatch]) -> usize {
@@ -68,8 +103,12 @@ pub fn ed25519_verify(
 }
 
 pub fn ed25519_verify_serial(batch: &mut PacketBatch) {
+    verify_packets_serial(batch, false);
+}
+
+pub fn verify_packets_serial(batch: &mut PacketBatch, enable_tx_v2: bool) {
     for packet in batch.iter_mut() {
-        if !packet.meta().discard() && !verify_packet(packet) {
+        if !packet.meta().discard() && !verify_packet_with_features(packet, enable_tx_v2) {
             packet.meta_mut().set_discard(true);
         }
     }

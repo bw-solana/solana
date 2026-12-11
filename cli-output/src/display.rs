@@ -227,7 +227,13 @@ fn write_transaction<W: io::Write>(
 
     write_version(w, transaction.version(), prefix)?;
     write_recent_blockhash(w, message.recent_blockhash(), prefix)?;
-    write_signatures(w, &transaction.signatures, sigverify_status, prefix)?;
+    if let VersionedMessage::V2(_) = message {
+        if let Some(id) = transaction.signatures.first() {
+            writeln!(w, "{prefix}Transaction ID: {id}")?;
+        }
+    } else {
+        write_signatures(w, &transaction.signatures, sigverify_status, prefix)?;
+    }
 
     let reserved_account_keys = ReservedAccountKeys::new_all_activated().active;
     for (account_index, account) in account_keys.iter().enumerate() {
@@ -272,8 +278,12 @@ fn write_transaction<W: io::Write>(
         write_address_table_lookups(w, address_table_lookups, prefix)?;
     }
 
-    if let VersionedMessage::V1(message) = message {
-        write_transaction_config(w, &message.config, prefix)?;
+    match message {
+        VersionedMessage::V1(message) => write_transaction_config(w, &message.config, prefix)?,
+        VersionedMessage::V2(message) => {
+            write_transaction_config(w, &message.as_v1().config, prefix)?;
+        }
+        _ => {}
     }
 
     if let Some(transaction_status) = transaction_status {

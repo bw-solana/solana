@@ -161,6 +161,13 @@ pub(crate) fn translate_sanitized_to_runtime_view<D: AsRef<[u8]>>(
     transaction_account_lock_limits: TransactionAccountLockLimits,
     preloaded_addresses: Option<(Option<LoadedAddresses>, Slot)>,
 ) -> Result<(RuntimeTransaction<ResolvedTransactionView<D>>, Slot), PacketHandlingError> {
+    if matches!(view.version(), TransactionVersion::V2)
+        && !bank
+            .feature_set
+            .is_active(&agave_feature_set::enable_tx_v2::id())
+    {
+        return Err(PacketHandlingError::Sanitization);
+    }
     let Ok(view) =
         RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(view, MessageHash::Compute)
     else {
@@ -203,7 +210,9 @@ fn load_addresses_for_view<D: AsRef<[u8]>>(
     bank: &Bank,
 ) -> Result<(Option<LoadedAddresses>, Slot), PacketHandlingError> {
     match view.version() {
-        TransactionVersion::Legacy | TransactionVersion::V1 => Ok((None, u64::MAX)),
+        TransactionVersion::Legacy | TransactionVersion::V1 | TransactionVersion::V2 => {
+            Ok((None, u64::MAX))
+        }
         TransactionVersion::V0 => bank
             .load_addresses_from_ref(view.address_table_lookup_iter())
             .map(|(loaded_addresses, deactivation_slot)| {

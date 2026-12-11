@@ -26,7 +26,7 @@ impl TransactionAccountLockLimits {
         match version {
             TransactionVersion::Legacy(_) => Ok(self.legacy),
             TransactionVersion::Number(0) => Ok(self.v0),
-            TransactionVersion::Number(1) => Ok(self.v1),
+            TransactionVersion::Number(1 | 2) => Ok(self.v1),
             _ => Err(TransactionError::UnsupportedVersion),
         }
     }
@@ -219,7 +219,7 @@ mod tests {
         assert_eq!(limits.for_version(TransactionVersion::Number(0)), Ok(32));
         assert_eq!(limits.for_version(TransactionVersion::Number(1)), Ok(96));
         assert_eq!(
-            limits.for_version(TransactionVersion::Number(2)),
+            limits.for_version(TransactionVersion::Number(3)),
             Err(TransactionError::UnsupportedVersion)
         );
     }

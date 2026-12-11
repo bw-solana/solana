@@ -1,0 +1,24 @@
+diff --git a/src/svm_message/sanitized_message.rs b/src/svm_message/sanitized_message.rs
+index 81ffc79..38a8394 100644
+--- a/src/svm_message/sanitized_message.rs
++++ b/src/svm_message/sanitized_message.rs
+@@ -16,6 +16,7 @@ impl SVMStaticMessage for SanitizedMessage {
+             SanitizedMessage::Legacy(_) => TransactionVersion::LEGACY,
+             SanitizedMessage::V0(_) => TransactionVersion::Number(0),
+             SanitizedMessage::V1(_) => TransactionVersion::Number(1),
++            SanitizedMessage::V2(_, _) => TransactionVersion::Number(2),
+         }
+     }
+ 
+diff --git a/src/svm_message/sanitized_versioned_transaction.rs b/src/svm_message/sanitized_versioned_transaction.rs
+index 2ebba56..5f43a96 100644
+--- a/src/svm_message/sanitized_versioned_transaction.rs
++++ b/src/svm_message/sanitized_versioned_transaction.rs
+@@ -15,6 +15,7 @@ impl SVMStaticMessage for SanitizedVersionedTransaction {
+             VersionedMessage::Legacy(_) => TransactionVersion::LEGACY,
+             VersionedMessage::V0(_) => TransactionVersion::Number(0),
+             VersionedMessage::V1(_) => TransactionVersion::Number(1),
++            VersionedMessage::V2(_) => TransactionVersion::Number(2),
+         }
+     }
+ 

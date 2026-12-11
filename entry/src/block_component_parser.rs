@@ -4,7 +4,8 @@ use {
         entry::{Entry, EntryView, MAX_DATA_SHREDS_SIZE},
     },
     agave_transaction_view::{
-        result::TransactionViewError, transaction_view::UnsanitizedTransactionView,
+        result::TransactionViewError, transaction_version::TransactionVersion,
+        transaction_view::UnsanitizedTransactionView,
     },
     bytes::Bytes,
     solana_hash::Hash,
@@ -124,8 +125,14 @@ pub fn parse<B: Into<Bytes>>(bytes: B) -> Result<ParsedBlockComponent, ParseErro
         });
     }
 
-    // Trailing bytes after the last entry are intentionally ignored, matching
-    // legacy `wincode::deserialize` behavior.
+    if offset != bytes.len()
+        && entry_views
+            .iter()
+            .flat_map(|entry| &entry.transactions)
+            .any(|tx| matches!(tx.version(), TransactionVersion::V2))
+    {
+        return Err(ParseError::TrailingBytes);
+    }
     Ok(ParsedBlockComponent::EntryBatch(entry_views))
 }
 
@@ -174,6 +181,9 @@ pub enum ParseError {
         tx_index: usize,
         error: TransactionViewError,
     },
+
+    #[error("trailing bytes after a v2 transaction entry batch")]
+    TrailingBytes,
 
     #[error("failed to deserialize block marker: {0}")]
     BlockMarker(wincode::ReadError),
