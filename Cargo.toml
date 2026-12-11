@@ -350,6 +350,7 @@ shaq = { version = "5.1.1" }
 shuttle = "0.9.3"
 signal-hook = "0.4.6"
 slab = "0.4.12"
+slh-dsa = { version = "=0.2.0", default-features = false }
 smallvec = { version = "1.16.6", default-features = false, features = ["union"] }
 smpl_jwt = "0.9.0"
 socket2 = "0.6.5"

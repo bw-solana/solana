@@ -3,18 +3,24 @@
 use {super::v1, alloc::sync::Arc, solana_hash::Hash};
 
 pub const V2_PREFIX: u8 = 0x82;
-pub const MAX_TRANSACTION_SIZE: usize = 4096;
+pub const MAX_TRANSACTION_SIZE: usize = 16_384;
 pub const ED25519_SCHEME: u8 = 0;
 pub const ED25519_SIGNATURE_SIZE: usize = 64;
 pub const ML_DSA_44_SCHEME: u8 = 1;
 pub const ML_DSA_44_PUBLIC_KEY_SIZE: usize = 1312;
 pub const ML_DSA_44_SIGNATURE_SIZE: usize = 2420;
+pub const SLH_DSA_SHA2_128S_SCHEME: u8 = 2;
+pub const SLH_DSA_SHA2_128S_PUBLIC_KEY_SIZE: usize = 32;
+pub const SLH_DSA_SHA2_128S_SIGNATURE_SIZE: usize = 7856;
 
 /// Complete typed signer record length, including the scheme byte.
 pub fn signer_size(scheme: u8) -> Option<usize> {
     match scheme {
         ED25519_SCHEME => Some(1 + ED25519_SIGNATURE_SIZE),
         ML_DSA_44_SCHEME => Some(2 + ML_DSA_44_PUBLIC_KEY_SIZE + ML_DSA_44_SIGNATURE_SIZE),
+        SLH_DSA_SHA2_128S_SCHEME => {
+            Some(2 + SLH_DSA_SHA2_128S_PUBLIC_KEY_SIZE + SLH_DSA_SHA2_128S_SIGNATURE_SIZE)
+        }
         _ => None,
     }
 }
@@ -57,6 +63,22 @@ impl TypedSigner {
         bytes[0] = ML_DSA_44_SCHEME;
         bytes[1] = bump;
         let (key_bytes, signature_bytes) = bytes[2..].split_at_mut(ML_DSA_44_PUBLIC_KEY_SIZE);
+        key_bytes.copy_from_slice(public_key);
+        signature_bytes.copy_from_slice(signature);
+        Self(bytes.as_slice().into())
+    }
+
+    pub fn slh_dsa_sha2_128s(
+        bump: u8,
+        public_key: &[u8; SLH_DSA_SHA2_128S_PUBLIC_KEY_SIZE],
+        signature: &[u8; SLH_DSA_SHA2_128S_SIGNATURE_SIZE],
+    ) -> Self {
+        let mut bytes =
+            [0; 2 + SLH_DSA_SHA2_128S_PUBLIC_KEY_SIZE + SLH_DSA_SHA2_128S_SIGNATURE_SIZE];
+        bytes[0] = SLH_DSA_SHA2_128S_SCHEME;
+        bytes[1] = bump;
+        let (key_bytes, signature_bytes) =
+            bytes[2..].split_at_mut(SLH_DSA_SHA2_128S_PUBLIC_KEY_SIZE);
         key_bytes.copy_from_slice(public_key);
         signature_bytes.copy_from_slice(signature);
         Self(bytes.as_slice().into())

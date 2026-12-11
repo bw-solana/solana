@@ -4,13 +4,14 @@
 use {
     crate::{
         packet::{BytesPacket, PacketBatch},
-        typed_signer::verify_ml_dsa_44,
+        typed_signer::{verify_ml_dsa_44, verify_slh_dsa_sha2_128s},
     },
     agave_transaction_view::{
         transaction_version::TransactionVersion,
         transaction_view::{SanitizedTransactionView, TransactionView, TypedSignerRef},
     },
     rayon::prelude::*,
+    solana_message::{v1, v2},
 };
 
 // Empirically derived to constrain max verify latency to ~8ms at lower packet counts
@@ -32,6 +33,9 @@ fn verify_packet_with_features(packet: &mut BytesPacket, enable_tx_v2: bool) -> 
     let Some(data) = packet.data(..) else {
         return false;
     };
+    if data.len() > v1::MAX_TRANSACTION_SIZE && data.first() != Some(&v2::V2_PREFIX) {
+        return false;
+    }
 
     let Ok(view) = SanitizedTransactionView::try_new_sanitized(data) else {
         return false;
@@ -73,6 +77,11 @@ pub fn verify_typed_transaction_view_signature<const SANITIZED: bool, D: AsRef<[
             public_key,
             signature,
         } => verify_ml_dsa_44(payer, message, bump, public_key, signature),
+        TypedSignerRef::SlhDsaSha2_128s {
+            bump,
+            public_key,
+            signature,
+        } => verify_slh_dsa_sha2_128s(payer, message, bump, public_key, signature),
     }
 }
 
@@ -510,6 +519,37 @@ mod tests {
         let mut packet = BytesPacket::from_bytes(None, wincode::serialize(&tx).unwrap());
 
         assert!(verify_packet(&mut packet));
+    }
+
+    #[test]
+    fn test_verify_packet_preserves_v1_size_limit_with_v2_enabled() {
+        let payer = Keypair::new();
+        let mut instruction =
+            system_instruction::transfer(&payer.pubkey(), &Pubkey::new_unique(), 1);
+        instruction.data.clear();
+        let mut message = v1::Message::try_compile_with_config(
+            &payer.pubkey(),
+            &[instruction],
+            Hash::new_unique(),
+            v1::TransactionConfig::empty(),
+        )
+        .unwrap();
+        let overhead = 1 + message.size() + v1::SIGNATURE_SIZE;
+
+        for (size, accepted) in [
+            (v1::MAX_TRANSACTION_SIZE, true),
+            (v1::MAX_TRANSACTION_SIZE + 1, false),
+        ] {
+            message.instructions[0].data.resize(size - overhead, 0);
+            let tx =
+                VersionedTransaction::try_new(VersionedMessage::V1(message.clone()), &[&payer])
+                    .unwrap();
+            let data = wincode::serialize(&tx).unwrap();
+            assert_eq!(data.len(), size);
+            let mut packet = BytesPacket::from_bytes(None, data);
+
+            assert_eq!(verify_packet_with_features(&mut packet, true), accepted);
+        }
     }
 
     #[test]

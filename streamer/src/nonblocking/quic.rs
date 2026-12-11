@@ -80,13 +80,9 @@ const QUIC_CONNECTION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 /// extraordinary has occurred (congestion control or flow control blocking)
 const LATE_REASSEMBLY_THRESHOLD: f32 = 1.5;
 
-// With the previous 1232-byte transaction limit, transactions were empirically
-// observed to use at most 4 chunks.
-// With the new 4096-byte limit, a max-sized transaction normally spans 3 or 4
-// full datagrams. Use 8 to allow headroom for partially filled datagrams.
-// This also sets the point at which PacketAccumulator stops retaining zero-copy
-// datagram slices and coalesces the stream into one owned buffer, so raising it
-// raises the memory a single stream can pin. See `PacketAccumulator::push`.
+// Eight chunks allow headroom for partially filled datagrams on the up-to-4-KiB
+// formats. Larger transactions can coalesce into one owned buffer sooner, which
+// bounds the number of datagram slices pinned by each stream.
 const MAX_EXPECTED_TRANSACTION_CHUNKS: usize = 8;
 
 // A struct to accumulate the bytes making up
@@ -2348,7 +2344,8 @@ pub mod test {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_client_connection_accepts_packet_up_to_configured_max_stream_data_bytes() {
-        let max_stream_data_bytes = MAX_TRANSACTION_SIZE as u32;
+        let num_bytes = solana_message::v2::MAX_TRANSACTION_SIZE;
+        let max_stream_data_bytes = num_bytes as u32;
         let SpawnTestServerResult {
             join_handle,
             receiver,
@@ -2368,14 +2365,10 @@ pub mod test {
         let client_connection = make_client_endpoint(&server_address, None).await;
         let mut send_stream = client_connection.open_uni().await.unwrap();
 
-        let num_bytes = max_stream_data_bytes - 1;
-        send_stream
-            .write_all(&vec![42; num_bytes as usize])
-            .await
-            .unwrap();
+        send_stream.write_all(&vec![42; num_bytes]).await.unwrap();
         send_stream.finish().unwrap();
 
-        check_received_packets(receiver, 1, num_bytes as usize).await;
+        check_received_packets(receiver, 1, num_bytes).await;
         assert_eq!(stats.invalid_stream_size.load(Ordering::Relaxed), 0);
 
         cancel.cancel();

@@ -32,6 +32,11 @@ pub enum TypedSignerRef<'a> {
         public_key: &'a [u8; v2::ML_DSA_44_PUBLIC_KEY_SIZE],
         signature: &'a [u8; v2::ML_DSA_44_SIGNATURE_SIZE],
     },
+    SlhDsaSha2_128s {
+        bump: u8,
+        public_key: &'a [u8; v2::SLH_DSA_SHA2_128S_PUBLIC_KEY_SIZE],
+        signature: &'a [u8; v2::SLH_DSA_SHA2_128S_SIGNATURE_SIZE],
+    },
 }
 
 /// A view into a serialized transaction.
@@ -222,6 +227,16 @@ impl<const SANITIZED: bool, D: AsRef<[u8]>> TransactionView<SANITIZED, D> {
                 let record = self.typed_signer_data()?;
                 let (public_key, signature) = record[2..].split_at(v2::ML_DSA_44_PUBLIC_KEY_SIZE);
                 TypedSignerRef::MlDsa44 {
+                    bump: record[1],
+                    public_key: public_key.try_into().unwrap(),
+                    signature: signature.try_into().unwrap(),
+                }
+            }
+            v2::SLH_DSA_SHA2_128S_SCHEME => {
+                let record = self.typed_signer_data()?;
+                let (public_key, signature) =
+                    record[2..].split_at(v2::SLH_DSA_SHA2_128S_PUBLIC_KEY_SIZE);
+                TypedSignerRef::SlhDsaSha2_128s {
                     bump: record[1],
                     public_key: public_key.try_into().unwrap(),
                     signature: signature.try_into().unwrap(),

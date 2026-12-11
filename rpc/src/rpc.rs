@@ -3853,15 +3853,10 @@ fn rpc_perf_sample_from_perf_sample(slot: u64, sample: PerfSample) -> RpcPerfSam
 
 // Base58 encoding is deprecated, so the original size limit also applies to v1/v2.
 const MAX_BASE58_SIZE: usize = 1683; // Golden, bump if PACKET_DATA_SIZE changes
-// V1 and v2 transactions are capped at 4096 bytes.
-const MAX_BASE64_SIZE: usize = 5464; // ceil(4096 / 3) * 4
+const MAX_BASE64_V1_SIZE: usize = solana_message::v1::MAX_TRANSACTION_SIZE.div_ceil(3) * 4;
+const MAX_BASE64_V2_SIZE: usize = solana_message::v2::MAX_TRANSACTION_SIZE.div_ceil(3) * 4;
 // Legacy/v0 transactions are still capped at PACKET_DATA_SIZE (1232 bytes).
 const MAX_BASE64_LEGACY_SIZE: usize = 1644; // ceil(1232 / 3) * 4
-
-// V1+ messages start with 0x81 (or higher). In base64 the top 6 bits of 0x81
-// Comparing the first two chars against "gQ" detects V1+ before decoding.
-// Revisit before V3 which will break this shortcut
-const V1_BASE64_PREFIX_LOWER_BOUND: &[u8] = b"gQ";
 
 fn decode_wire(encoded: String, encoding: TransactionBinaryEncoding) -> Result<Vec<u8>> {
     let (wire_output, max_raw_size) = match encoding {
@@ -3883,14 +3878,18 @@ fn decode_wire(encoded: String, encoding: TransactionBinaryEncoding) -> Result<V
         }
         TransactionBinaryEncoding::Base64 => {
             inc_new_counter_info!("rpc-base64_encoded_tx", 1);
-            let (max_encoded_size, max_raw_size) = if encoded
-                .as_bytes()
-                .get(..2)
-                .is_some_and(|p| p >= V1_BASE64_PREFIX_LOWER_BOUND)
-            {
-                (MAX_BASE64_SIZE, solana_message::v1::MAX_TRANSACTION_SIZE)
-            } else {
-                (MAX_BASE64_LEGACY_SIZE, PACKET_DATA_SIZE)
+            // The first two base64 characters encode the version byte and
+            // the high nibble of the next byte. Select the cap before allocation.
+            let (max_encoded_size, max_raw_size) = match encoded.as_bytes() {
+                // 0x81: g followed by base64 indices 16 through 31.
+                [b'g', b'Q'..=b'Z' | b'a'..=b'f', ..] => {
+                    (MAX_BASE64_V1_SIZE, solana_message::v1::MAX_TRANSACTION_SIZE)
+                }
+                // 0x82: g followed by base64 indices 32 through 47.
+                [b'g', b'g'..=b'v', ..] => {
+                    (MAX_BASE64_V2_SIZE, solana_message::v2::MAX_TRANSACTION_SIZE)
+                }
+                _ => (MAX_BASE64_LEGACY_SIZE, PACKET_DATA_SIZE),
             };
             if encoded.len() > max_encoded_size {
                 return Err(Error::invalid_params(format!(
@@ -9313,10 +9312,13 @@ pub mod tests {
         let tx58 = bs58::encode(&ff_tx58_input).into_string();
         assert_eq!(tx58.len(), MAX_BASE58_SIZE);
 
-        // Base64 is sized for the largest supported transaction version (v1).
+        // Base64 size limits match the encoded sizes for v1 and v2.
         let ff_tx64_input = vec![0xffu8; solana_message::v1::MAX_TRANSACTION_SIZE];
         let tx64 = BASE64_STANDARD.encode(&ff_tx64_input);
-        assert_eq!(tx64.len(), MAX_BASE64_SIZE);
+        assert_eq!(tx64.len(), MAX_BASE64_V1_SIZE);
+        let ff_tx64_input = vec![0xffu8; solana_message::v2::MAX_TRANSACTION_SIZE];
+        let tx64 = BASE64_STANDARD.encode(&ff_tx64_input);
+        assert_eq!(tx64.len(), MAX_BASE64_V2_SIZE);
     }
 
     #[test]
@@ -9348,7 +9350,7 @@ pub mod tests {
             decode_wire(tx64, TransactionBinaryEncoding::Base64).unwrap_err(),
             Error::invalid_params(format!(
                 "base64 encoded data too large: {tx64_len} bytes (max: encoded/raw \
-                 {MAX_BASE64_SIZE}/{})",
+                 {MAX_BASE64_V1_SIZE}/{})",
                 solana_message::v1::MAX_TRANSACTION_SIZE,
             ))
         );
@@ -9363,7 +9365,7 @@ pub mod tests {
 
         let tx64 = BASE64_STANDARD.encode(&tx_ser);
         let tx64_len = tx64.len();
-        assert!(tx64_len > MAX_BASE64_LEGACY_SIZE && tx64_len < MAX_BASE64_SIZE);
+        assert!(tx64_len > MAX_BASE64_LEGACY_SIZE && tx64_len < MAX_BASE64_V1_SIZE);
         assert_eq!(
             decode_wire(tx64, TransactionBinaryEncoding::Base64).unwrap_err(),
             Error::invalid_params(format!(
@@ -9465,6 +9467,48 @@ pub mod tests {
                 "decoded data too large: {too_big} bytes (max: {} bytes)",
                 solana_message::v1::MAX_TRANSACTION_SIZE,
             ))
+        );
+    }
+
+    #[test]
+    fn test_decode_wire_v2_size_limit() {
+        let max_size = solana_message::v2::MAX_TRANSACTION_SIZE;
+        let mut wire = vec![0u8; max_size];
+        wire[0] = solana_message::v2::V2_PREFIX;
+        for next_byte in [0, u8::MAX] {
+            wire[1] = next_byte;
+            assert_eq!(
+                decode_wire(
+                    BASE64_STANDARD.encode(&wire),
+                    TransactionBinaryEncoding::Base64
+                )
+                .unwrap(),
+                wire,
+            );
+        }
+
+        wire.push(0);
+        let encoded = BASE64_STANDARD.encode(&wire);
+        assert_eq!(encoded.len(), MAX_BASE64_V2_SIZE);
+        assert_eq!(
+            decode_wire(encoded, TransactionBinaryEncoding::Base64).unwrap_err(),
+            Error::invalid_params(format!(
+                "decoded data too large: {} bytes (max: {max_size} bytes)",
+                wire.len(),
+            )),
+        );
+    }
+
+    #[test]
+    fn test_decode_wire_reserved_version_has_no_v2_allowance() {
+        let wire = vec![0x83; solana_message::v2::MAX_TRANSACTION_SIZE];
+        let encoded = BASE64_STANDARD.encode(wire);
+        assert_eq!(
+            decode_wire(encoded, TransactionBinaryEncoding::Base64).unwrap_err(),
+            Error::invalid_params(format!(
+                "base64 encoded data too large: {MAX_BASE64_V2_SIZE} bytes (max: encoded/raw \
+                 {MAX_BASE64_LEGACY_SIZE}/{PACKET_DATA_SIZE})",
+            )),
         );
     }
 

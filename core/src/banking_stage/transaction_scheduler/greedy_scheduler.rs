@@ -24,9 +24,8 @@ use {
     std::num::Saturating,
 };
 
-// 15% of a batch is chosen as a target. If all entries are within this bound, the
-// maximum padding in a batch is 15%. 15% is also chosen because it is close to the
-// maximum transaction size (4096 / ~13% batch size).
+// If all entries fit within 15% of a shred batch, the maximum padding is 15%.
+// A transaction that exceeds this batching target is scheduled on its own.
 const DEFAULT_TARGET_ENTRY_BYTES_PER_BATCH: u64 =
     get_data_shred_bytes_per_batch_typical() * 15 / 100;
 
@@ -629,7 +628,7 @@ mod test {
     }
 
     #[test]
-    fn test_default_entry_bytes_target_exceeds_max_transaction_size() {
+    fn test_default_entry_bytes_target_exceeds_v1_transaction_size() {
         assert!(
             ENTRY_OVERHEAD_BYTES + (MAX_TRANSACTION_SIZE as u64)
                 < GreedySchedulerConfig::default().target_entry_bytes_per_batch
