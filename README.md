@@ -10,6 +10,8 @@
 [![Release status](https://github.com/anza-xyz/agave/actions/workflows/release.yml/badge.svg)](https://github.com/anza-xyz/agave/actions/workflows/release.yml)
 [![codecov](https://codecov.io/gh/anza-xyz/agave/branch/master/graph/badge.svg)](https://codecov.io/gh/anza-xyz/agave)
 
+The [SIMD-0759 quickstart](SIMD-0759.md) builds this branch, runs an ML-DSA-44 transfer, and verifies it during ledger replay.
+
 # Building
 
 ## **1. Install rustc, cargo and rustfmt.**
