@@ -42,5 +42,5 @@ log-*/
 # download-test-vectors.sh artifacts
 /fd-vectors/
 
-# Local sources prepared by sdk-patches/apply.sh
-/vendor/
+# Standalone lockfiles for vendored crates
+/vendor/*/Cargo.lock
