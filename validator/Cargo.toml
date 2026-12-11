@@ -88,6 +88,7 @@ solana-runtime = { workspace = true }
 solana-sdk-ids = { workspace = true }
 solana-sha256-hasher = { workspace = true, features = ["sha2"] }
 solana-send-transaction-service = { workspace = true }
+solana-signature = { workspace = true }
 solana-signer = { workspace = true }
 solana-storage-bigtable = { workspace = true }
 solana-streamer = { workspace = true }

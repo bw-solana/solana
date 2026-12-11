@@ -1,5 +1,5 @@
 use {
-    clap::{App, Arg, SubCommand},
+    clap::{App, Arg, ArgMatches, SubCommand},
     ml_dsa::{Keypair as _, MlDsa44, SigningKey},
     solana_commitment_config::CommitmentConfig,
     solana_keypair::read_keypair_file,
@@ -8,6 +8,7 @@ use {
     solana_pubkey::Pubkey,
     solana_rpc_client::rpc_client::RpcClient,
     solana_sha256_hasher::hashv,
+    solana_signature::Signature,
     solana_signer::Signer,
     solana_system_interface::instruction::transfer,
     solana_transaction::{Transaction, versioned::VersionedTransaction},
@@ -43,13 +44,43 @@ fn keygen(path: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn rpc_client(args: &ArgMatches<'_>) -> RpcClient {
+    RpcClient::new_with_commitment(args.value_of("url").unwrap(), CommitmentConfig::confirmed())
+}
+
+fn wait_for_confirmation(rpc: &RpcClient, id: Signature) -> Result<(), Box<dyn Error>> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        let response = rpc.get_signature_statuses(&[id])?;
+        if let Some(status) = response.value.into_iter().next().flatten()
+            && status.satisfies_commitment(rpc.commitment())
+        {
+            status.status?;
+            println!("confirmed {id} slot={}", status.slot);
+            return Ok(());
+        }
+        sleep(Duration::from_millis(200));
+    }
+    Err(format!("confirmation timed out for {id}").into())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let key_arg = Arg::from_usage("<KEYFILE> 'ML-DSA seed file or Solana Ed25519 keypair'");
+    let url_arg = Arg::from_usage("--url <URL> 'Private cluster RPC URL'")
+        .default_value("http://127.0.0.1:8899");
     let args = App::new("agave-typed-signer")
         .about("Sign and confirm a transfer on a private Agave cluster")
         .setting(clap::AppSettings::SubcommandRequiredElseHelp)
         .subcommand(SubCommand::with_name("keygen").arg(key_arg.clone()))
         .subcommand(SubCommand::with_name("address").arg(key_arg.clone()))
+        .subcommand(
+            SubCommand::with_name("confirm")
+                .about("Poll RPC for a submitted transaction")
+                .arg(Arg::from_usage(
+                    "<ID> 'Transaction ID returned by transfer'",
+                ))
+                .arg(url_arg.clone()),
+        )
         .subcommand(
             SubCommand::with_name("transfer")
                 .arg(key_arg)
@@ -60,14 +91,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                         .possible_values(&["ml-dsa-44", "ed25519", "legacy"])
                         .default_value("ml-dsa-44"),
                 )
-                .arg(
-                    Arg::from_usage("--url <URL> 'Private cluster RPC URL'")
-                        .default_value("http://127.0.0.1:8899"),
-                ),
+                .arg(Arg::from_usage(
+                    "--submit-only 'Return after RPC accepts the submission'",
+                ))
+                .arg(url_arg),
         )
         .get_matches();
     let (command, args) = args.subcommand();
     let args = args.unwrap();
+    if command == "confirm" {
+        let id = args.value_of("ID").unwrap().parse::<Signature>()?;
+        return wait_for_confirmation(&rpc_client(args), id);
+    }
     let path = Path::new(args.value_of("KEYFILE").unwrap());
     if command == "keygen" {
         keygen(path)?;
@@ -81,8 +116,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let recipient = args.value_of("RECIPIENT").unwrap().parse::<Pubkey>()?;
     let lamports = args.value_of("LAMPORTS").unwrap().parse::<u64>()?;
-    let commitment = CommitmentConfig::confirmed();
-    let rpc = RpcClient::new_with_commitment(args.value_of("url").unwrap(), commitment);
+    let rpc = rpc_client(args);
     let blockhash = rpc.get_latest_blockhash()?;
     let scheme = args.value_of("scheme").unwrap();
     let config = v1::TransactionConfig {
@@ -137,16 +171,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let wire_len = wincode::serialized_size(&transaction)?;
     let id = rpc.send_transaction(&transaction)?;
     println!("submitted {id} wire_len={wire_len}");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline {
-        if let Some(status) = rpc.get_signature_statuses(&[id])?.value.pop().flatten() {
-            if status.satisfies_commitment(commitment) {
-                status.status?;
-                println!("confirmed {id} slot={}", status.slot);
-                return Ok(());
-            }
-        }
-        sleep(Duration::from_millis(200));
+    if args.is_present("submit-only") {
+        return Ok(());
     }
-    Err(format!("confirmation timed out for {id}").into())
+    wait_for_confirmation(&rpc, id)
 }

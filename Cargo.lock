@@ -534,6 +534,7 @@ dependencies = [
  "solana-sdk-ids",
  "solana-send-transaction-service",
  "solana-sha256-hasher",
+ "solana-signature",
  "solana-signer",
  "solana-storage-bigtable",
  "solana-streamer",
