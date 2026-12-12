@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run three equal-stake Quantumglow validators on localhost through five epochs."""
+"""Run equal-stake Quantumglow validators on localhost through five epochs."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -12,11 +12,11 @@ import signal
 import subprocess
 import time
 
-from monitor import PORTS, monitor, verify_results
+from monitor import PORTS, configure_ports, monitor, verify_results
 
 
 RUST_LOG = (
-    "warn,solana_core::validator=info,solana_core::block_creation_loop=info,"
+    "warn,solana_gossip::cluster_info=debug,solana_core::validator=info,solana_core::block_creation_loop=info,"
     "solana_runtime::bank=info,agave_votor::event_handler=info,agave_votor::root_utils=info,"
     "solana_ledger::blockstore::ax=info,solana_core::ax_service=info,agave_votor::ax_votor=info"
 )
@@ -102,9 +102,9 @@ def launch(directory, validator, index, node):
         "--no-xdp", "--log", "validator.log",
     ]
     if index:
-        command.extend(["--entrypoint", "127.0.0.1:48100"])
+        command.extend(["--entrypoint", f"127.0.0.1:{PORTS['a'] + 201}"])
     cpus = sorted(os.sched_getaffinity(0))
-    count = min(16, len(cpus) // 3)
+    count = min(16, len(cpus) // len(PORTS))
     if count >= 8 and shutil.which("taskset"):
         group = cpus[index * count:(index + 1) * count]
         command = ["taskset", "-c", ",".join(map(str, group)), *command]
@@ -137,7 +137,11 @@ def main():
     parser.add_argument("--bin-dir", type=Path, default=Path(__file__).resolve().parents[2] / "target/release")
     parser.add_argument("--genesis", type=Path, help="Defaults to solana-genesis in --bin-dir")
     parser.add_argument("--smoke", action="store_true", help="Use two 128-slot epochs")
+    parser.add_argument("--validators", type=int, choices=(3, 5), default=3)
+    parser.add_argument("--base-port", type=int, default=47899,
+                        help="First RPC port, remaining nodes use increments of 1,000")
     args = parser.parse_args()
+    configure_ports(args.validators, args.base_port)
     binaries = args.bin_dir.resolve()
     validator = binaries / "agave-validator"
     genesis = (args.genesis or binaries / "solana-genesis").resolve()
@@ -149,6 +153,7 @@ def main():
     votes = prepare(directory, binaries, genesis, slots)
     config = {
         "slots_per_epoch": slots, "epochs": epochs, "target_slot_ms": 200, "votes": votes,
+        "base_port": args.base_port,
         "sha256": {str(file): sha256(file) for file in (
             validator, binaries / "agave-typed-signer", genesis, directory / "genesis/genesis.bin"
         )},

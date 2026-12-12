@@ -14,12 +14,20 @@ import time
 from urllib.request import build_opener, ProxyHandler, Request
 
 
-PORTS = {"a": 47899, "b": 48899, "c": 49899}
+PORTS = {}
+
+
+def configure_ports(count=3, base=47899):
+    PORTS.clear()
+    PORTS.update({chr(ord("a") + i): base + 1000 * i for i in range(count)})
+
+
+configure_ports()
 FINAL = {"commitment": "finalized"}
 REGISTRY = "GP6WT43mjqV4SaEeFQPJpwziEoAw93ZhuR9YAmrdP5hc"
 HTTP = build_opener(ProxyHandler({}))
 AUTH = re.compile(
-    r"Ax table authenticated vote=(\w+) epoch=(\d+) root=(\w+) address=(\w+) at_slot=(\d+)"
+    r"Ax (?:page|table) authenticated vote=(\w+) epoch=(\d+) root=(\w+) address=(\w+) at_slot=(\d+)"
 )
 PROOF = re.compile(r"(Signed|Verified) Ax leader commitment slot=(\d+) id=(\w+)")
 FROZEN = re.compile(r"bank frozen: (\d+) hash: (\w+)")
@@ -101,7 +109,7 @@ def registrations(directory, votes, slots, epochs):
     for node in PORTS:
         with (directory / node / "validator.log").open(errors="replace") as log:
             for line in log:
-                if "Ax table authenticated" in line and (match := AUTH.search(line)):
+                if "authenticated vote=" in line and (match := AUTH.search(line)):
                     vote, epoch, root, address, slot = match.groups()
                     observed[vote, int(epoch)].setdefault(node, (root, address, int(slot)))
 
@@ -138,7 +146,7 @@ def verify_cached_tables(directory, records, slots):
         path = f"ledger/ax-tables/{root}.ax-public"
         table = (directory / "a" / path).read_bytes()
         check(table_root(table, record["epoch"], slots) == root, f"Incorrect Merkle root {root}")
-        for node in ("b", "c"):
+        for node in list(PORTS)[1:]:
             check((directory / node / path).read_bytes() == table, f"Different Ax table on {node}")
 
 
@@ -146,7 +154,7 @@ def checkpoint(epoch, slots):
     start = max(1, epoch * slots)
     end = (epoch + 1) * slots - 1
     blocks = [rpc(node, "getBlocks", start, end, FINAL) for node in PORTS]
-    check(blocks[0] and blocks[0] == blocks[1] == blocks[2],
+    check(blocks[0] and all(b == blocks[0] for b in blocks),
           f"Missing or inconsistent finalized slots for epoch {epoch}")
     last = blocks[0][-1]
     options = {**FINAL, "transactionDetails": "none", "rewards": False,
@@ -285,7 +293,7 @@ def timing_report(directory, slots, epochs, checkpoints=None):
                 after_ready.append(completed - block_ready)
         return dict(shared_finalizations=shared, matching_bank_hashes=shared,
                     leader_commitments=shared,
-                    peer_verifications=2 * shared, slot_start_spacing=stats(gaps),
+                    peer_verifications=(len(PORTS) - 1) * shared, slot_start_spacing=stats(gaps),
                     within_window_spacing=stats(within), between_window_spacing=stats(window),
                     start_to_all_finalized=stats(to_final), leader_block_to_all_finalized=stats(after_ready))
 
@@ -304,7 +312,12 @@ def verify_results(directory):
     expected = {(vote, epoch) for vote in config["votes"].values() for epoch in range(epochs + 1)}
     check(expected == {(r["vote"], r["epoch"]) for r in result["registrations"]},
           "Missing root registration")
-    verify_cached_tables(directory, result["registrations"], slots)
+    configure_ports(len(config["votes"]), config.get("base_port", 47899))
+    if (directory / "a/ledger/ax-pages").is_dir():
+        from pages import verify_pages
+        result["pages"] = verify_pages(directory, config, result["registrations"])
+    else:
+        verify_cached_tables(directory, result["registrations"], slots)
     result["timing"] = timing_report(directory, slots, epochs, result["checkpoints"])
     (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result["timing"]["overall"], indent=2))

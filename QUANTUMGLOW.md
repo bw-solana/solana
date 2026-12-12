@@ -2,7 +2,7 @@
 
 This opt-in Agave prototype uses the scheduled leader's **Ax notarization vote as the block commitment**. Every data and coding shred retains the classic Ed25519 signature over its erasure batch's Merkle root. User transactions can still use Ed25519, ML-DSA or SLH-DSA. The consensus design follows [Quantumglow §§5.2–5.4, especially Definition 53](https://drive.google.com/file/d/1RPJ9OyohFMuFfLmTB5ydPYlrKTIlUxq9/view).
 
-Use fresh genesis, ledger and key directories. The `quantumglow-v2` registry and key format are incompatible with the earlier SLH-DSA block trailer demo. Validators on a cluster without the opt-in registry continue to use standard Agave consensus.
+Use fresh genesis, ledger and key directories. The `quantumglow-v3` slot commitment, gossip and vote formats require all validators to upgrade together. Earlier full-table and SLH-DSA trailer ledgers use incompatible formats. Validators on a cluster without the opt-in registry continue to use standard Agave consensus.
 
 ## Build
 
@@ -14,42 +14,61 @@ cargo build --release --locked --config 'profile.release.lto=false' \
   --bin agave-validator --bin agave-typed-signer --bin solana-keygen --bin solana-genesis
 ```
 
-## Reproduce the three-validator run
+## Reproduce the five-validator comparison
 
-The [five-epoch results](scripts/quantumglow-epochs/RESULTS.md) include the registration slots, timing distributions and offline ledger replay instructions.
+Use Python 3 and a fresh output directory for each cluster. A full run takes about three hours on localhost. It creates five equal stakes, 10,000 slots per epoch without warmup and a 200 ms target from genesis (64 ticks of 3,125 microseconds). Each validator gets its own Ax directory and shares only the genesis archive. The harness sends root registrations and no application traffic. It shuts down its own processes after all RPCs have finalized at least slot 50,000.
 
-The harness uses Python 3 and the binaries above. It creates three equal stakes, bootstraps only the epoch 0 roots and shares only the genesis archive. Each validator starts with its own Ax directory. The script runs until all three RPCs report a finalized slot of at least 50,000, then shuts down its own processes. Allow about three hours and use a fresh output directory with space for three ledgers. The harness sends root registrations only. It does not add a user transaction workload.
-
-```bash
-python3 -B scripts/quantumglow-epochs/run.py /tmp/quantumglow-full
-```
-
-For a short check of rotation across two 128-slot epochs, run `python3 -B scripts/quantumglow-epochs/run.py /tmp/quantumglow-smoke --smoke`.
-
-The full configuration uses 10,000 slots per epoch without warmup. The genesis setting of 64 ticks at 3,125 microseconds each sets a 200 ms slot target starting at slot zero. The three localhost RPC ports are 47899, 48899 and 49899. Gossip uses 48100, 49100 and 50100, each followed by a range of 101 dynamic ports.
+Run the rolling implementation from the patched checkout after the build above.
 
 ```bash
-tail -f /tmp/quantumglow-full/rpc.jsonl
+python3 -B scripts/quantumglow-epochs/run.py /tmp/ax-rolling --validators 5 --base-port 37899
 ```
 
-After the run, `result.json` contains the stake, matching finalized slots and checkpoint blockhashes, root account addresses, registration transactions, table arrival slots and timing distributions. The monitor checks all three copies of each public table, recomputes its root independently and compares it to finalized RPC account data. It checks frozen bank hashes, logged leader signatures and peer verification for each finalized block ID. The measurements exclude the genesis block. Slot spacing measures consecutive leader starts. Finalization latency ends at the last validator's first finalization event for the block. Alpenglow applies a 50 ms production buffer once per four-slot leader window, so the mean slot spacing on localhost can be shorter than the configured 200 ms.
-
-Recheck the saved RPC records against the public tables and logs after shutdown with the following command.
+To compare with the full-table implementation, build the baseline with the same counters in a separate worktree. Use the new harness for both runs. The two port ranges are disjoint so the clusters can run concurrently.
 
 ```bash
-python3 -B scripts/quantumglow-epochs/monitor.py /tmp/quantumglow-full
+git worktree add --detach /tmp/agave-ax-baseline 1a907714d6
+cargo build --manifest-path /tmp/agave-ax-baseline/Cargo.toml \
+  --target-dir /tmp/agave-ax-baseline/target --release --locked --config 'profile.release.lto=false' \
+  -p agave-validator -p solana-keygen -p solana-genesis \
+  --bin agave-validator --bin agave-typed-signer --bin solana-keygen --bin solana-genesis
+python3 -B scripts/quantumglow-epochs/run.py /tmp/ax-baseline --validators 5 \
+  --bin-dir /tmp/agave-ax-baseline/target/release
 ```
 
-The output directory contains private keys. Share only the reports `config.json` and `result.json`.
+After both runs finish, compare the measured peaks and totals.
+
+```bash
+python3 -B scripts/quantumglow-epochs/compare.py /tmp/ax-baseline /tmp/ax-rolling
+```
+
+The cache counter measures public key values, fallback roots and headers held by the verifier, including its own validator's rows. It excludes disk archives, temporary issuer key generation, transport buffers, allocator overhead and signatures. Gossip counters include signed requests, response framing, page proofs and retries at the outgoing batch builder. They exclude UDP/IP headers and other gossip. The busiest second is a sliding one-second interval across all nodes. Fallback proof bytes are counted separately per Votor broadcast before fanout.
+
+For a quick rotation check, run `python3 -B scripts/quantumglow-epochs/run.py /tmp/ax-smoke --validators 5 --smoke` for two 128-slot epochs. Omitting `--validators` keeps the original three-validator setup. RPC starts at port 47899 by default and increments by 1,000. The gossip port is 201 above each RPC port, followed by a range of 101 dynamic ports.
+
+```bash
+tail -f /tmp/ax-rolling/rpc.jsonl
+```
+
+Each run's `result.json` records active stakes, finalized slot counts, checkpoint blockhashes, root account addresses, registration transactions, first authentication slots and timing distributions. The monitor independently reconstructs every compact page and Merkle path from the owner's public table and checks archived copies against the finalized on-chain roots. It checks bank hashes and leader signatures against peer verifications for every finalized block, excluding genesis. Slot spacing measures consecutive leader starts. Finalization latency ends at the last validator's first finalization event for the block. Agave applies a 50 ms production buffer per four-slot window, so mean slot spacing on localhost can be shorter than 200 ms.
+
+Recheck the saved RPC records against the public key archives and logs after shutdown with the following command.
+
+```bash
+python3 -B scripts/quantumglow-epochs/monitor.py /tmp/ax-rolling
+```
+
+The output directories contain private keys. Share only the reports `config.json`, `result.json` and the comparison output. The [earlier three-validator results](scripts/quantumglow-epochs/RESULTS.md) describe the full-table implementation.
 
 ## What happens in each epoch
 
-1. Each voter generates a fresh 32-byte private seed for the following epoch. Its public table contains a 32-byte public seed, 13 ordered 24-byte values per slot and one 32-byte rotation key. At 10,000 slots that totals 3,120,064 bytes per voter.
+1. Each voter generates a fresh 32-byte private seed for the following epoch. Its local public table contains a 32-byte public seed, 13 ordered 24-byte values per slot and one 32-byte rotation key. The 3,120,064-byte table for a 10,000-slot epoch stays on the signing validator. It prepares a compact version on disk for distribution.
 2. The validator signs a transaction to publish its next root to the native registry `GP6WT43mjqV4SaEeFQPJpwziEoAw93ZhuR9YAmrdP5hc`. The PDA seeds are `ax-epoch`, the vote account and the target epoch encoded as a little-endian u64. The identity pays fees and rent. The program checks the vote account identity and a dedicated 848-byte WOTS-TS authorization committed by the current epoch root. It accepts only the immediate successor and creates a write-once account. The transaction goes to local banking and the TPU forwarding stage for upcoming leaders. Retries reuse the same Ax authorization until the account is rooted.
-3. Peers request missing 1,024-byte chunks over the existing gossip sockets. Signed gossip frames carry the public keys outside the CRDS value set. The receiver checks the exact length, slot range, Merkle tree and rotation key against the root in its rooted bank. Epoch zero gets a startup discovery period because it has no preceding epoch.
-4. The rank in a vote or approval identifies the vote account through the epoch stake map. The slot, message kind and ordinal select a one-time key in the authenticated table. Block-bearing messages use 952-byte WOTS-TS signatures. Slot-only messages use 24-byte reveals. A missing table or mismatched root prevents the vote from being counted.
-5. After the final shred batch, the leader signs the Alpenglow double-Merkle block ID with the slot's ordinary Ax Notar key. The vote travels separately over Votor QUIC and peers relay the signed message once. Replay waits for the matching leader commitment before completing the block. It verifies the signature against the locally reconstructed block ID and the scheduled leader's registered key. Detached signatures live in the ledger's `ax_commitment` column and authenticated public tables in `ledger/ax-tables` for offline replay.
-6. If the shreds arrive without a leader vote, replay waits 100 ms before requesting the missing vote over Votor QUIC. It retries with another peer every 500 ms and authenticates the original signed response. Two different authenticated commitments from the scheduled leader trigger a skip attempt for the remaining unvoted slots in its window.
+3. Peers request only complete pages ending at most 1,000 slots ahead of their local root. A page covers 16 aligned slots. At every advance, the verifier drops expired rows and extends the far end when the next page fits. The target spans 985–1,000 future slots, including across epoch boundaries. The first page of epoch 1 becomes eligible at slot 9,015. Gossip keeps one extra previous page of signed responses for lagging peers.
+4. Each 104-byte row contains the 24-byte Notar, Finalize and NotarApproval keys followed by a 32-byte Merkle root of the other ten keys. At 10,000 slots, each page adds a 64-byte public seed and rotation key header and a 320-byte epoch proof. The two signed gossip chunks each carry 1,024 payload bytes outside the CRDS value set. The verifier authenticates each page against its on-chain epoch root and drops the proof from memory.
+5. Votor resolves the vote account from the epoch stake rank and selects the one-time key by slot, message and ordinal. Notar, Finalize and NotarApproval use the cached row directly. Other messages carry four sibling hashes (128 bytes) proving that the key recovered from the signature belongs at its assigned position under the fallback root. A missing page, invalid proof or mismatched root prevents the vote from being counted.
+6. After the final shred batch, the leader signs the Alpenglow double-Merkle block ID with the slot's ordinary Ax Notar key. The vote travels separately over Votor QUIC and peers relay the signed message once. Replay waits for the matching leader commitment before completing the block. It verifies the signature against the locally reconstructed block ID and the scheduled leader's registered key. Detached signatures live in the ledger's `ax_commitment` column and authenticated pages with their proofs in `ledger/ax-pages` for offline replay.
+7. If the shreds arrive without a leader vote, replay waits 100 ms before requesting the missing vote over Votor QUIC. It retries with another peer every 500 ms and authenticates the original signed response. Two different authenticated commitments from the scheduled leader trigger a skip attempt for the remaining unvoted slots in its window.
 
 This local design retains Agave's shred transport. It uses Votor relay and deduplication for the leader vote, without implementing Rotor's relay-count threshold. The dedicated successor authorization and gossip framing are prototype choices. The validator set must be bootstrapped at genesis. There is no late enrollment, recovery from a missed registration, full historical sync for a fresh node, or exportable finalization proof.
 
