@@ -4,8 +4,8 @@ use {
     agave_bls_sigverify::bls_sigverifier::MAX_VOTE_SLOT_DISTANCE_FROM_ROOT,
     agave_votor_messages::{
         ax::{
-            AX_REVEAL_SIGNATURE_BYTES, AX_WOTS_SIGNATURE_BYTES, AxEpochPublicKeys, AxMessage,
-            AxSignature, AxSigner,
+            AX_FALLBACK_PROOF_BYTES, AX_REVEAL_SIGNATURE_BYTES, AX_WOTS_SIGNATURE_BYTES,
+            AxEpochPublicKeys, AxMessage, AxSignature, AxSigner,
         },
         consensus_message::{Block, BlockId},
     },
@@ -16,7 +16,10 @@ use {
     solana_clock::{Epoch, Slot},
     solana_hash::Hash,
     solana_ledger::{
-        blockstore::{Blockstore, ax::epoch_range},
+        blockstore::{
+            Blockstore,
+            ax::{epoch_range, registered_root},
+        },
         leader_schedule_cache::LeaderScheduleCache,
     },
     solana_pubkey::Pubkey,
@@ -31,16 +34,17 @@ use {
     tokio::sync::mpsc,
 };
 
-const WIRE_MAGIC: &[u8] = b"Ax\x01";
+const WIRE_MAGIC: &[u8] = b"Ax\x02";
 const WIRE_HEADER_LEN: usize = WIRE_MAGIC.len() + 2 + 2 + 1 + 8 + 1;
-const MAX_PACKET_LEN: usize = WIRE_HEADER_LEN + 32 + AX_WOTS_SIGNATURE_BYTES;
+const MAX_PACKET_LEN: usize =
+    WIRE_HEADER_LEN + 32 + AX_WOTS_SIGNATURE_BYTES + AX_FALLBACK_PROOF_BYTES;
 const MAX_PARENT_READY_LOOKAHEAD: Slot = 40;
 const OWN_QUEUE_CAPACITY: usize = 1024;
 const MAX_FLUSH_MESSAGES: usize = 64;
 
 // QUIC authenticates the requesting peer. A request never carries stake or
 // a return address. The response is the original leader's normal Notar packet.
-const REPAIR_MAGIC: &[u8] = b"AxR\x01";
+const REPAIR_MAGIC: &[u8] = b"AxR\x02";
 
 fn repair_request(block: Block, version: u16) -> Bytes {
     Bytes::from(
@@ -106,13 +110,16 @@ pub(crate) struct VerifiedAxMessage {
     pub(crate) total_stake: u64,
 }
 
-struct AxPacket {
+struct AxPacket<'a> {
     rank: u16,
     message: AxMessage,
     signature: AxSignature,
+    // The signature recovers the leaf. Only fallback and skip messages need
+    // a path from that leaf to the root in the authenticated slot row.
+    proof: &'a [u8],
 }
 
-impl AxPacket {
+impl<'a> AxPacket<'a> {
     fn encode(&self, shred_version: u16) -> Bytes {
         let (tag, slot, block_id) = match self.message {
             AxMessage::Notar(block) => (1, block.slot, Some(block.block_id)),
@@ -128,7 +135,8 @@ impl AxPacket {
         let mut bytes = Vec::with_capacity(
             WIRE_HEADER_LEN
                 .saturating_add(block_id_len)
-                .saturating_add(self.signature.as_bytes().len()),
+                .saturating_add(self.signature.as_bytes().len())
+                .saturating_add(self.proof.len()),
         );
         bytes.extend_from_slice(WIRE_MAGIC);
         bytes.extend_from_slice(&shred_version.to_le_bytes());
@@ -140,10 +148,11 @@ impl AxPacket {
         }
         bytes.push(self.signature.ordinal());
         bytes.extend_from_slice(self.signature.as_bytes());
+        bytes.extend_from_slice(self.proof);
         Bytes::from(bytes)
     }
 
-    fn decode(bytes: &[u8], shred_version: u16) -> Option<Self> {
+    fn decode(bytes: &'a [u8], shred_version: u16) -> Option<Self> {
         if bytes.len() > MAX_PACKET_LEN {
             return None;
         }
@@ -175,29 +184,37 @@ impl AxPacket {
             8 => AxMessage::SkipApproval(slot),
             _ => return None,
         };
-        let (&ordinal, signature) = bytes.split_first()?;
+        let (&ordinal, body) = bytes.split_first()?;
         let expected_signature_len = if message.block().is_some() {
             AX_WOTS_SIGNATURE_BYTES
         } else {
             AX_REVEAL_SIGNATURE_BYTES
         };
-        if signature.len() != expected_signature_len {
+        let (signature, proof) = body.split_at_checked(expected_signature_len)?;
+        if proof.len() != message.proof_len() {
             return None;
         }
         Some(Self {
             rank: u16::from_le_bytes(*rank),
             message,
             signature: AxSignature::from_bytes(ordinal, signature).ok()?,
+            proof,
         })
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct AxBroadcast {
+    bytes: Bytes,
+    proof_len: usize,
 }
 
 #[derive(Default)]
 struct AxOutbox {
     root_slot: Slot,
-    sent: BTreeMap<Slot, Vec<Bytes>>,
+    sent: BTreeMap<Slot, Vec<AxBroadcast>>,
     pending_local: VecDeque<VerifiedAxMessage>,
-    pending_remote: VecDeque<(Slot, Bytes)>,
+    pending_remote: VecDeque<(Slot, AxBroadcast)>,
 }
 
 impl AxOutbox {
@@ -223,12 +240,16 @@ impl AxOutbox {
             return;
         }
         let sent = self.sent.entry(slot).or_default();
-        if sent.contains(&bytes) {
+        let packet = AxBroadcast {
+            bytes,
+            proof_len: item.message.proof_len(),
+        };
+        if sent.contains(&packet) {
             return;
         }
-        sent.push(bytes.clone());
+        sent.push(packet.clone());
         self.pending_local.push_back(item);
-        self.pending_remote.push_back((slot, bytes));
+        self.pending_remote.push_back((slot, packet));
     }
 
     fn refresh(&mut self) {
@@ -253,14 +274,21 @@ impl AxOutbox {
             self.pending_local.pop_front();
         }
         for _ in 0..MAX_FLUSH_MESSAGES {
-            let Some((_, packet)) = self.pending_remote.front() else {
+            let Some((slot, packet)) = self.pending_remote.front() else {
                 break;
             };
             if remote
-                .try_send(EgressMessage::Broadcast(packet.clone()))
+                .try_send(EgressMessage::Broadcast(packet.bytes.clone()))
                 .is_err()
             {
                 break;
+            }
+            if packet.proof_len != 0 {
+                // Count each successful handoff to QUIC, including refreshes.
+                log::info!(
+                    "Ax fallback broadcast slot={slot} proof_bytes={}",
+                    packet.proof_len
+                );
             }
             self.pending_remote.pop_front();
         }
@@ -355,10 +383,9 @@ impl AxVotor {
         let vote = self
             .vote_account
             .ok_or_else(|| io::Error::other("no local Ax voter"))?;
-        let epoch = bank.epoch();
-        let keys = self.blockstore.ax_keys(bank, vote, epoch, None)?;
+        let keys = self.local_keys(bank, vote)?;
         let mut signers = self.signers.lock();
-        let signer = self.signer(bank, vote, epoch, &keys, &mut signers)?;
+        let signer = self.signer(bank, vote, bank.epoch(), &mut signers)?;
         signer
             .sign_rotation_with_keys(&keys, next_root)
             .map_err(io::Error::other)
@@ -369,12 +396,22 @@ impl AxVotor {
             .join(format!("{vote_account}.{epoch}.ax-{kind}"))
     }
 
+    /// Transiently load our own table for startup validation and rotation.
+    /// Regular signing and verification use only the authenticated page.
+    fn local_keys(&self, bank: &Bank, vote: Pubkey) -> io::Result<AxEpochPublicKeys> {
+        let epoch = bank.epoch();
+        let root = registered_root(bank, &vote, epoch)
+            .ok_or_else(|| io::Error::other("missing or malformed local Ax root"))?;
+        let bytes = fs::read(self.path(vote, epoch, "public"))?;
+        AxEpochPublicKeys::from_bytes(epoch_range(bank, epoch)?, root, &bytes)
+            .map_err(io::Error::other)
+    }
+
     fn signer<'a>(
         &self,
         bank: &Bank,
         vote_account: Pubkey,
         epoch: Epoch,
-        keys: &AxEpochPublicKeys,
         signers: &'a mut BTreeMap<Epoch, AxSigner>,
     ) -> io::Result<&'a mut AxSigner> {
         signers.retain(|epoch, _| *epoch >= bank.epoch());
@@ -390,11 +427,6 @@ impl AxVotor {
                     self.path(vote_account, epoch, "journal"),
                 )
                 .map_err(io::Error::other)?;
-                if !signer.matches_public_seed(keys) {
-                    return Err(io::Error::other(
-                        "Ax signer does not match the epoch public table",
-                    ));
-                }
                 Ok(entry.insert(signer))
             }
         }
@@ -403,12 +435,14 @@ impl AxVotor {
     /// Checks the local voter's pinned public table, seed, and locked signing journal at startup.
     pub fn validate_local(&self, bank: &Bank) -> io::Result<()> {
         if let Some(vote_account) = self.vote_account {
-            let epoch = bank.epoch();
-            let bytes = fs::read(self.path(vote_account, epoch, "public"))?;
-            let keys = self
-                .blockstore
-                .ax_keys(bank, vote_account, epoch, Some(&bytes))?;
-            self.signer(bank, vote_account, epoch, &keys, &mut self.signers.lock())?;
+            let keys = self.local_keys(bank, vote_account)?;
+            let mut signers = self.signers.lock();
+            let signer = self.signer(bank, vote_account, bank.epoch(), &mut signers)?;
+            if !signer.matches_public_seed(&keys) {
+                return Err(io::Error::other(
+                    "Ax signer does not match the epoch public table",
+                ));
+            }
         }
         Ok(())
     }
@@ -458,6 +492,7 @@ impl AxVotor {
             rank,
             message: AxMessage::Notar(block),
             signature,
+            proof: &[],
         };
         self.egress
             .try_send(EgressMessage::Unicast {
@@ -485,12 +520,12 @@ impl AxVotor {
         }
         let stakes = bank.get_rank_map(slot)?;
         let entry = stakes.get_pubkey_stake_entry(packet.rank.into())?;
-        let epoch = bank.epoch_schedule().get_epoch(slot);
-        let keys = self
+        let page = self
             .blockstore
-            .ax_keys(bank, entry.vote_account_pubkey, epoch, None)
+            .ax_page(bank, entry.vote_account_pubkey, slot, None)
             .ok()?;
-        keys.verify(packet.message, &packet.signature).ok()?;
+        page.verify(packet.message, &packet.signature, packet.proof)
+            .ok()?;
         // A repaired commitment is for a lagging node. Do not amplify the
         // unicast exchange into another cluster-wide broadcast.
         let repaired = matches!(packet.message, AxMessage::Notar(block)
@@ -554,12 +589,21 @@ impl AxVotor {
             ));
         }
         let epoch = bank.epoch_schedule().get_epoch(slot);
-        let keys = self.blockstore.ax_keys(bank, vote_account, epoch, None)?;
+        let page = self.blockstore.ax_page(bank, vote_account, slot, None)?;
         let mut signers = self.signers.lock();
-        let signer = self.signer(bank, vote_account, epoch, &keys, &mut signers)?;
+        let signer = self.signer(bank, vote_account, epoch, &mut signers)?;
+        if !page.matches_signer(signer) {
+            return Err(io::Error::other(
+                "Ax signer does not match the authenticated page",
+            ));
+        }
         let signature = signer.sign(message).map_err(io::Error::other)?;
-        keys.verify(message, &signature).map_err(io::Error::other)?;
+        let proof = signer
+            .fallback_proof(message, signature.ordinal())
+            .map_err(io::Error::other)?;
         drop(signers);
+        page.verify(message, &signature, &proof)
+            .map_err(io::Error::other)?;
         self.record_leader_vote(bank, vote_account, message, &signature)?;
 
         let ordinal = signature.ordinal();
@@ -567,6 +611,7 @@ impl AxVotor {
             rank,
             message,
             signature,
+            proof: &proof,
         }
         .encode(self.shred_version);
         let verified = VerifiedAxMessage {
@@ -604,8 +649,15 @@ impl AxVotor {
 mod tests {
     use super::*;
 
-    #[test]
-    fn ax_repair_unicasts_and_reauthenticates_original_leader_vote() {
+    fn ax_peers(
+        dir: &std::path::Path,
+    ) -> (
+        Bank,
+        Pubkey,
+        AxVotor,
+        AxVotor,
+        mpsc::Receiver<EgressMessage>,
+    ) {
         use {
             agave_votor_messages::ax::AxEpoch,
             solana_account::Account,
@@ -625,14 +677,16 @@ mod tests {
         )
         .genesis_config;
         config.epoch_schedule = EpochSchedule::custom(32, 32, false);
-        let dir = tempfile::tempdir().unwrap();
-        let mut signer = AxSigner::initialize(
+        // Neither Votor has a local epoch table. The sender holds a seed and
+        // a journal. Both peers receive just the first authenticated page.
+        fs::write(dir.join(format!("{vote}.0.ax-seed")), [7; 32]).unwrap();
+        let keys = AxSigner::initialize(
             AxEpoch::new(0, 32).unwrap(),
             [7; 32],
-            dir.path().join("journal"),
+            dir.join(format!("{vote}.0.ax-journal")),
         )
-        .unwrap();
-        let keys = signer.public_keys();
+        .unwrap()
+        .public_keys();
         config.accounts.insert(
             ax_epoch_key_address(&vote, 0),
             Account {
@@ -644,33 +698,89 @@ mod tests {
         );
         let bank = Bank::new_for_tests(&config);
         let leaders = Arc::new(LeaderScheduleCache::new_from_bank(&bank));
-        let make_votor = |name: &str| {
-            let store = Arc::new(Blockstore::open(&dir.path().join(name)).unwrap());
+        let make_votor = |name: &str, voter: Option<Pubkey>| {
+            let store = Arc::new(Blockstore::open(&dir.join(name)).unwrap());
             store
-                .ax_keys(&bank, vote, 0, Some(&keys.to_bytes()))
+                .ax_page(&bank, vote, 0, Some(&keys.page_bytes(0).unwrap()))
                 .unwrap();
             let (tx, rx) = mpsc::channel(4);
             (
-                AxVotor::new(
-                    dir.path().to_path_buf(),
-                    store,
-                    leaders.clone(),
-                    None,
-                    9,
-                    tx,
-                )
-                .unwrap(),
+                AxVotor::new(dir.to_path_buf(), store, leaders.clone(), voter, 9, tx).unwrap(),
                 rx,
             )
         };
-        let (server, mut rx) = make_votor("server");
-        let (client, _) = make_votor("client");
+        let (server, rx) = make_votor("server", Some(vote));
+        let (client, _) = make_votor("client", None);
+        (
+            bank,
+            validators[0].node_keypair.pubkey(),
+            server,
+            client,
+            rx,
+        )
+    }
+
+    #[test]
+    fn ax_only_fallback_and_skip_packets_require_merkle_proofs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bank, node, server, client, mut rx) = ax_peers(dir.path());
         let block = Block::new_unique(1);
-        let signature = signer.sign(AxMessage::Notar(block)).unwrap();
+        for message in [
+            AxMessage::Notar(block),
+            AxMessage::Finalize(block.slot),
+            AxMessage::NotarApproval(block),
+            AxMessage::NotarFallback(Block::new_unique(2)),
+            AxMessage::NotarFallbackApproval(Block::new_unique(2)),
+            AxMessage::Skip(3),
+            AxMessage::SkipFallback(3),
+            AxMessage::SkipApproval(3),
+        ] {
+            server.publish(&bank, &node, message).unwrap();
+            let EgressMessage::Broadcast(bytes) = rx.try_recv().unwrap() else {
+                panic!("expected a broadcast vote");
+            };
+            let packet = AxPacket::decode(&bytes, 9).unwrap();
+            let mut datagram = Datagram {
+                peer_pubkey: node,
+                peer_address: "127.0.0.1:1234".parse().unwrap(),
+                message: bytes.clone(),
+            };
+            assert_eq!(client.verify(&bank, 0, &datagram).unwrap().message, message);
+            if matches!(
+                message,
+                AxMessage::Notar(_) | AxMessage::Finalize(_) | AxMessage::NotarApproval(_)
+            ) {
+                assert!(packet.proof.is_empty());
+                continue;
+            }
+            assert_eq!(packet.proof.len(), 128);
+            let mut tampered = bytes.to_vec();
+            *tampered.last_mut().unwrap() ^= 1;
+            datagram.message = tampered.into();
+            assert!(client.verify(&bank, 0, &datagram).is_none());
+            datagram.message = bytes.slice(..bytes.len().checked_sub(packet.proof.len()).unwrap());
+            assert!(client.verify(&bank, 0, &datagram).is_none());
+        }
+        // The second page hasn't arrived yet, so the signer must wait.
+        assert!(
+            server
+                .publish(&bank, &node, AxMessage::Finalize(16))
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn ax_repair_unicasts_and_reauthenticates_original_leader_vote() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bank, node, server, client, mut rx) = ax_peers(dir.path());
+        let block = Block::new_unique(1);
         server
-            .blockstore
-            .store_ax_commitment(block, &signature)
+            .publish(&bank, &node, AxMessage::Notar(block))
             .unwrap();
+        let EgressMessage::Broadcast(original) = rx.try_recv().unwrap() else {
+            panic!("expected a leader broadcast");
+        };
         let request = Datagram {
             peer_pubkey: Pubkey::new_unique(),
             peer_address: "127.0.0.1:1234".parse().unwrap(),
@@ -681,6 +791,7 @@ mod tests {
             panic!("expected a unicast repair response");
         };
         assert_eq!(peer, request.peer_pubkey);
+        assert_eq!(original, message);
         let mut tampered = message.to_vec();
         *tampered.last_mut().unwrap() ^= 1;
         let mut reply = Datagram {
@@ -748,6 +859,7 @@ mod tests {
                 rank: 222,
                 message,
                 signature: AxSignature::from_bytes(ordinal, &vec![8; signature_len]).unwrap(),
+                proof: &[7; AX_FALLBACK_PROOF_BYTES][..message.proof_len()],
             };
             let bytes = packet.encode(VERSION);
             assert!(bytes.len() <= MAX_PACKET_LEN);
@@ -755,7 +867,11 @@ mod tests {
             assert_eq!(decoded.rank, packet.rank);
             assert_eq!(decoded.message, message);
             assert_eq!(decoded.signature, packet.signature);
+            assert_eq!(decoded.proof, packet.proof);
             assert!(AxPacket::decode(&bytes, 99).is_none());
+            let mut legacy = bytes.to_vec();
+            legacy[2] = 1;
+            assert!(AxPacket::decode(&legacy, VERSION).is_none());
             assert!(AxPacket::decode(&bytes[..bytes.len().saturating_sub(1)], VERSION).is_none());
             let mut trailing = bytes.to_vec();
             trailing.push(0);
@@ -766,6 +882,7 @@ mod tests {
             rank: 222,
             message: AxMessage::Notar(block),
             signature: AxSignature::from_bytes(0, &[0; AX_REVEAL_SIGNATURE_BYTES]).unwrap(),
+            proof: &[],
         };
         assert!(AxPacket::decode(&wrong_signature_kind.encode(VERSION), VERSION).is_none());
     }

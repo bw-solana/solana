@@ -2,7 +2,7 @@
 
 use {solana_address::Address as Pubkey, std::sync::LazyLock};
 
-pub const BLOCK_COMMITMENT_CONFIG: &[u8] = b"quantumglow-v2";
+pub const BLOCK_COMMITMENT_CONFIG: &[u8] = b"quantumglow-v3";
 
 // Opt-in native registry id. Off-curve SHA-256 digest of
 // "agave-quantumglow-genesis-registry-v1" followed by 0x00.
@@ -52,7 +52,7 @@ mod tests {
         assert_ne!(address, ax_epoch_key_address(&Pubkey::new_unique(), 0));
         assert!(!commitment_enabled(
             &COMMITMENT_REGISTRY_OWNER,
-            b"quantumglow-v1"
+            b"quantumglow-v2"
         ));
     }
 }

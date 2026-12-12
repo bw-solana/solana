@@ -202,17 +202,50 @@ fn test_quantumglow_replay_authenticates_entire_block() {
     );
     assert!(blockstore.requested_ax_repair(block));
     let vote = leader.vote_address;
-    let mut corrupted = keys.to_bytes();
+    blockstore.advance_ax_window(0);
+    let page = keys.page_bytes(0).unwrap();
+    let mut corrupted = page.clone();
     corrupted[64] ^= 1;
     assert!(
         blockstore
-            .ax_keys(&bank, vote, 0, Some(&corrupted))
+            .ax_page(&bank, vote, slot, Some(&corrupted))
             .is_err()
     );
-    assert!(blockstore.ax_keys(&bank, vote, 0, None).is_err());
-    blockstore
-        .ax_keys(&bank, vote, 0, Some(&keys.to_bytes()))
-        .unwrap();
+    assert!(blockstore.ax_page(&bank, vote, slot, None).is_err());
+    blockstore.ax_page(&bank, vote, slot, Some(&page)).unwrap();
+    assert_eq!(
+        blockstore
+            .ax_page(&bank, vote, slot, None)
+            .unwrap()
+            .first_slot(),
+        1
+    );
+    assert!(blockstore.ax_page(&bank, vote, 16, Some(&page)).is_err());
+    blockstore.advance_ax_window(8);
+    assert_eq!(
+        blockstore
+            .ax_page(&bank, vote, 9, None)
+            .unwrap()
+            .first_slot(),
+        9
+    );
+    // An older slot reauthenticates from disk without growing the cache.
+    assert_eq!(
+        blockstore
+            .ax_page(&bank, vote, slot, None)
+            .unwrap()
+            .first_slot(),
+        0
+    );
+    assert_eq!(
+        blockstore
+            .ax_page(&bank, vote, 9, None)
+            .unwrap()
+            .first_slot(),
+        9
+    );
+    blockstore.advance_ax_window(15);
+    assert!(blockstore.ax_pages.read().unwrap().pages.is_empty());
     let wrong = signer.sign(AxMessage::NotarApproval(block)).unwrap();
     blockstore.store_ax_commitment(block, &wrong).unwrap();
     assert!(!blockstore.requested_ax_repair(block));

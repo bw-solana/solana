@@ -3,9 +3,12 @@
 //! This profile instantiates §5.2 of the Alpenglow v1.2 whitepaper with
 //! SHA-256, 24-byte WOTS-TS chain values, radix 32, and target sum 781.
 //! The epoch root also commits to a separate radix-64 one-time rotation key.
-//! A public epoch table is usable after authenticating its Merkle root.
+//! Verification keys are distributed as independently authenticated compact
+//! pages. The full table is local to the signing validator.
 
+mod page;
 mod rotation;
+pub use page::{AX_FALLBACK_PROOF_BYTES, AX_PAGE_SLOTS, AX_SLOT_BYTES, AxPage};
 pub use rotation::{AX_ROTATION_PROOF_BYTES, verify_rotation};
 
 use {
@@ -31,7 +34,6 @@ const VOTE_WOTS: Wots<WOTS_CHAINS> = Wots {
 const RANDOMIZER_BYTES: usize = 16;
 const WOTS_KEYS_PER_SLOT: usize = 9;
 const KEYS_PER_SLOT: usize = 13;
-const SLOT_TREE_LEAVES: usize = 16;
 const PUBLIC_SEED_BYTES: usize = 32;
 const MAX_EPOCH_SLOTS: u32 = 432_000;
 const JOURNAL_MAGIC: &[u8; 8] = b"AGAVEAX1";
@@ -135,6 +137,14 @@ impl AxEpoch {
             .saturating_mul(KEYS_PER_SLOT as u32)
             .saturating_add(kind);
         Ok((first_key, capacity))
+    }
+
+    fn key_index(self, message: AxMessage, ordinal: u8) -> Result<u32, AxError> {
+        let (start, capacity) = self.key_range(message)?;
+        if ordinal >= capacity {
+            return Err(AxError::InvalidSignature);
+        }
+        Ok(start.saturating_add(u32::from(ordinal)))
     }
 }
 
@@ -263,26 +273,19 @@ pub struct AxEpochPublicKeys {
     rotation_key: AxRoot,
     public_seed: PublicSeed,
     keys: Vec<OneTimeValue>,
+    pages: page::PageTree,
 }
 
 impl AxEpochPublicKeys {
-    /// Derives the full public key table, for pre-distribution before an epoch starts.
+    /// Derives the full local table for producing compact verification pages.
     pub fn derive(epoch: AxEpoch, secret_seed: &[u8; 32]) -> Self {
         let public_seed = public_seed(epoch, secret_seed);
         let mut keys = vec![[0; VALUE_BYTES]; epoch.key_count()];
         keys.par_iter_mut().enumerate().for_each(|(index, key)| {
-            let is_wots = index % KEYS_PER_SLOT < WOTS_KEYS_PER_SLOT;
-            let index = index as u32;
-            *key = if is_wots {
-                VOTE_WOTS.public_key(secret_seed, &public_seed, index)[..VALUE_BYTES]
-                    .try_into()
-                    .unwrap()
-            } else {
-                let secret = secret_value(secret_seed, &public_seed, index, 0);
-                reveal_commitment(&public_seed, index, &secret)
-            };
+            *key = derive_key(secret_seed, &public_seed, index as u32);
         });
-        let table_root = epoch_root(epoch, &public_seed, &keys);
+        let pages = page::PageTree::new(epoch, &keys);
+        let table_root = pages.table_root(epoch, &public_seed);
         let rotation_key = rotation::public_key(secret_seed, &table_root);
         Self {
             epoch,
@@ -290,10 +293,11 @@ impl AxEpochPublicKeys {
             rotation_key,
             public_seed,
             keys,
+            pages,
         }
     }
 
-    /// Authenticates a distributed public table against a trusted validator epoch root.
+    /// Authenticates a local public table against a trusted validator epoch root.
     pub fn from_bytes(epoch: AxEpoch, pinned_root: AxRoot, bytes: &[u8]) -> Result<Self, AxError> {
         if bytes.len() != epoch.public_table_len() {
             return Err(AxError::InvalidPublicKeys);
@@ -301,7 +305,8 @@ impl AxEpochPublicKeys {
         let (public_seed, bytes) = bytes.split_first_chunk::<PUBLIC_SEED_BYTES>().unwrap();
         let (bytes, rotation_key) = bytes.split_last_chunk::<32>().unwrap();
         let keys = bytes.as_chunks::<VALUE_BYTES>().0;
-        let table_root = epoch_root(epoch, public_seed, keys);
+        let pages = page::PageTree::new(epoch, keys);
+        let table_root = pages.table_root(epoch, public_seed);
         if rotation::commit(&table_root, rotation_key) != pinned_root {
             return Err(AxError::InvalidPublicKeys);
         }
@@ -311,6 +316,7 @@ impl AxEpochPublicKeys {
             rotation_key: *rotation_key,
             public_seed: *public_seed,
             keys: keys.to_vec(),
+            pages,
         })
     }
 
@@ -324,7 +330,7 @@ impl AxEpochPublicKeys {
         self.epoch
     }
 
-    /// Serializes the public seed, ordered one-time keys, and rotation key for gossip.
+    /// Serializes the local table. Gossip sends only [Self::page_bytes].
     pub fn to_bytes(&self) -> Vec<u8> {
         let keys = self.keys.as_flattened();
         let mut bytes = Vec::with_capacity(self.epoch.public_table_len());
@@ -336,11 +342,7 @@ impl AxEpochPublicKeys {
 
     /// Verifies a detached signature against its assigned key in the authenticated table.
     pub fn verify(&self, message: AxMessage, signature: &AxSignature) -> Result<(), AxError> {
-        let (start, capacity) = self.epoch.key_range(message)?;
-        if signature.ordinal >= capacity {
-            return Err(AxError::InvalidSignature);
-        }
-        let index = start.saturating_add(u32::from(signature.ordinal));
+        let index = self.epoch.key_index(message, signature.ordinal)?;
         let key = recover_public_key(&self.public_seed, index, message, signature)?;
         if key != self.keys[index as usize] {
             return Err(AxError::InvalidSignature);
@@ -725,38 +727,15 @@ fn hash24(parts: &[&[u8]]) -> OneTimeValue {
     hashv(parts).as_bytes()[..VALUE_BYTES].try_into().unwrap()
 }
 
-fn epoch_root(epoch: AxEpoch, seed: &PublicSeed, keys: &[OneTimeValue]) -> AxRoot {
-    let empty_slot = *hashv(&[b"AGAVE_AX_EMPTY_SLOT_V1"]).as_bytes();
-    let capacity = (epoch.slots as usize).next_power_of_two();
-    let mut slot_roots = Vec::with_capacity(capacity);
-    keys.par_chunks_exact(KEYS_PER_SLOT)
-        .map(slot_tree_root)
-        .collect_into_vec(&mut slot_roots);
-    slot_roots.resize(capacity, empty_slot);
-    let tree_root = merkle_root(&mut slot_roots, b"AGAVE_AX_EPOCH_NODE_V1");
-    *hashv(&[b"AGAVE_AX_EPOCH_ROOT_V1", seed, &epoch.bytes(), &tree_root]).as_bytes()
-}
-
-fn slot_tree_root(keys: &[OneTimeValue]) -> AxRoot {
-    let empty_key = *hashv(&[b"AGAVE_AX_EMPTY_KEY_V1"]).as_bytes();
-    let mut leaves = [empty_key; SLOT_TREE_LEAVES];
-    for (leaf, key) in leaves.iter_mut().zip(keys) {
-        *leaf = *hashv(&[b"AGAVE_AX_OTS_LEAF_V1", key]).as_bytes();
+fn derive_key(secret: &AxRoot, seed: &PublicSeed, index: u32) -> OneTimeValue {
+    if (index as usize) % KEYS_PER_SLOT < WOTS_KEYS_PER_SLOT {
+        VOTE_WOTS.public_key(secret, seed, index)[..VALUE_BYTES]
+            .try_into()
+            .unwrap()
+    } else {
+        let value = secret_value(secret, seed, index, 0);
+        reveal_commitment(seed, index, &value)
     }
-    merkle_root(&mut leaves, b"AGAVE_AX_SLOT_NODE_V1")
-}
-
-fn merkle_root(nodes: &mut [AxRoot], domain: &[u8]) -> AxRoot {
-    let mut width = nodes.len();
-    while width > 1 {
-        let next_width = width / 2;
-        for parent in 0..next_width {
-            let left = parent.saturating_mul(2);
-            nodes[parent] = *hashv(&[domain, &nodes[left], &nodes[left | 1]]).as_bytes();
-        }
-        width = next_width;
-    }
-    nodes[0]
 }
 
 #[cfg(test)]
@@ -787,9 +766,9 @@ mod tests {
         assert_eq!(
             keys.table_root,
             [
-                0x42, 0x58, 0xda, 0x4a, 0x4e, 0x62, 0x85, 0x29, 0x0f, 0x54, 0xc9, 0x24, 0xad, 0xaa,
-                0x38, 0x97, 0x0d, 0xdb, 0xfc, 0x83, 0xd1, 0x2a, 0xdc, 0x05, 0xad, 0x51, 0x05, 0x7a,
-                0x42, 0x39, 0x81, 0xec,
+                0x3b, 0x34, 0x77, 0x5f, 0x6b, 0x48, 0x15, 0xa9, 0x73, 0x3c, 0x40, 0x74, 0xec, 0x05,
+                0x31, 0xc1, 0x26, 0xaa, 0xff, 0x61, 0x8f, 0x44, 0xaa, 0x69, 0x94, 0x34, 0xee, 0xc0,
+                0x77, 0x55, 0xcd, 0x92
             ],
         );
         let keys = AxEpochPublicKeys::from_bytes(epoch, keys.root(), &keys.to_bytes()).unwrap();

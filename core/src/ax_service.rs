@@ -1,15 +1,15 @@
-//! Pre-distribute and register Ax keys during the epoch preceding their use.
+//! Register each successor root one epoch ahead and stream a bounded window of Ax pages.
 //! Only the genesis epoch needs a local bootstrap root.
 use {
     crate::banking_channels::AxTransactionSender,
     agave_votor::ax_votor::AxVotor,
-    agave_votor_messages::ax::{AxEpoch, AxEpochPublicKeys, AxSigner},
+    agave_votor_messages::ax::{AX_PAGE_SLOTS, AxEpoch, AxEpochPublicKeys, AxSigner},
     rand::{TryRngCore, rngs::OsRng},
-    solana_clock::Epoch,
+    solana_clock::{Epoch, Slot},
     solana_gossip::cluster_info::ClusterInfo,
     solana_ledger::blockstore::{
         Blockstore,
-        ax::{epoch_range, registered_root},
+        ax::{AX_LOOKAHEAD, epoch_range, registered_root},
     },
     solana_perf::packet::{BytesPacket, Meta, PACKET_DATA_SIZE, PacketBatch},
     solana_pubkey::Pubkey,
@@ -20,7 +20,7 @@ use {
     std::{
         collections::HashSet,
         fs::{self, File},
-        io::{self, Write},
+        io::{self, Read, Seek, SeekFrom, Write},
         path::{Path, PathBuf},
         sync::{
             Arc,
@@ -128,18 +128,90 @@ fn local_table(
     Ok(keys)
 }
 
+/// A voter's complete table stays local. Precompute the compact proofs once
+/// when generating the epoch. Read only pages in the rolling window into RAM.
+fn save_pages(
+    directory: &Path,
+    vote: Pubkey,
+    epoch: Epoch,
+    keys: &AxEpochPublicKeys,
+) -> io::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    for page in 0..keys.epoch().page_count() {
+        file.write_all(&keys.page_bytes(page).map_err(io::Error::other)?)?;
+    }
+    file.as_file().sync_all()?;
+    file.persist(directory.join(format!("{vote}.{epoch}.ax-pages")))
+        .map_err(io::Error::other)?;
+    File::open(directory)?.sync_all()
+}
+
+fn read_page(
+    directory: &Path,
+    vote: Pubkey,
+    epoch: Epoch,
+    range: AxEpoch,
+    page: u32,
+) -> io::Result<Vec<u8>> {
+    let mut file = File::open(directory.join(format!("{vote}.{epoch}.ax-pages")))?;
+    let stride = range.page_len(0).map_err(io::Error::other)?;
+    file.seek(SeekFrom::Start(
+        u64::from(page).saturating_mul(stride as u64),
+    ))?;
+    let mut bytes = vec![0; range.page_len(page).map_err(io::Error::other)?];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+type PageId = (Epoch, u32);
+
+fn page_at(bank: &Bank, slot: Slot) -> PageId {
+    let (epoch, index) = bank.get_epoch_and_slot_index(slot);
+    (epoch, (index / u64::from(AX_PAGE_SLOTS)) as u32)
+}
+
+/// The right edge rounds down to a complete authenticated page. Even at an
+/// epoch boundary a peer cannot be asked for rows beyond root + AX_LOOKAHEAD.
+fn window_end(bank: &Bank, root: Slot) -> Slot {
+    let schedule = bank.epoch_schedule();
+    let next = schedule.get_epoch(root).saturating_add(1);
+    let limit = root
+        .saturating_add(AX_LOOKAHEAD)
+        .min(schedule.get_last_slot_in_epoch(next));
+    let (epoch, offset) = schedule.get_epoch_and_slot_index(limit);
+    if limit == schedule.get_last_slot_in_epoch(epoch) {
+        limit
+    } else {
+        limit.saturating_sub(offset.saturating_add(1) % u64::from(AX_PAGE_SLOTS))
+    }
+}
+
+#[derive(Default)]
+struct Window {
+    ready: HashSet<(PageId, Pubkey)>,
+    complete: Option<(PageId, PageId)>,
+}
+
 impl AxService {
     pub fn start(self) -> io::Result<JoinHandle<()>> {
         let bank = self.banks.root();
         let epoch = bank.epoch();
         if let Some(vote) = self.voter {
-            let keys = self.blockstore.ax_keys(&bank, vote, epoch, None)?;
-            self.cluster.publish_ax_table(vote, epoch, keys.to_bytes());
+            let root = registered_root(&bank, &vote, epoch)
+                .ok_or_else(|| io::Error::other("missing current Ax root"))?;
+            let keys = AxEpochPublicKeys::from_bytes(
+                epoch_range(&bank, epoch)?,
+                root,
+                &fs::read(self.directory.join(format!("{vote}.{epoch}.ax-public")))?,
+            )
+            .map_err(io::Error::other)?;
+            save_pages(&self.directory, vote, epoch, &keys)?;
         }
-        // A fresh genesis has no preceding epoch. Allow gossip to bootstrap
-        // before voting, without making an offline peer a permanent barrier.
+        let mut window = Window::default();
+        // Genesis has no previous epoch. Bootstrap the current pages before
+        // voting, without making an offline peer a permanent barrier.
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !self.exit.load(Ordering::Relaxed) && !self.sync(&bank, epoch)? {
+        while !self.exit.load(Ordering::Relaxed) && !self.sync(&bank, &mut window)? {
             if Instant::now() >= deadline {
                 warn!("Waiting for remaining Ax peers in background for epoch {epoch}");
                 break;
@@ -150,10 +222,9 @@ impl AxService {
         thread::Builder::new()
             .name("solAxEpoch".into())
             .spawn(move || {
-                // Key generation and failed local registrations must never
-                // prevent downloading keys needed to verify peer votes.
+                // Independent of key generation and registration retries.
                 thread::scope(|scope| {
-                    scope.spawn(|| self.sync_epochs());
+                    scope.spawn(|| self.sync_window(window));
                     while !self.exit.load(Ordering::Relaxed) {
                         if let Err(err) = self.run_epoch() {
                             error!("Ax epoch preparation failed: {err}");
@@ -164,74 +235,111 @@ impl AxService {
             })
     }
 
-    fn sync_epochs(&self) {
-        let mut ready = HashSet::new();
+    fn sync_window(&self, mut window: Window) {
+        let mut previous = None;
         while !self.exit.load(Ordering::Relaxed) {
             let bank = self.banks.root();
-            let epoch = bank.epoch();
-            ready.retain(|&target| target >= epoch);
-            for target in [epoch, epoch.saturating_add(1)] {
-                if ready.contains(&target) {
-                    continue;
+            if previous != Some(bank.slot()) || window.complete.is_none() {
+                if let Err(err) = self.sync(&bank, &mut window) {
+                    warn!("Ax window sync failed: {err}");
                 }
-                match self.sync(&bank, target) {
-                    Ok(true) => {
-                        ready.insert(target);
-                        info!("All Ax tables ready epoch={target} at_slot={}", bank.slot());
-                    }
-                    Ok(false) => (),
-                    Err(err) => warn!("Ax table sync failed for epoch {target}: {err}"),
-                }
+                previous = Some(bank.slot());
             }
             drop(bank);
-            thread::sleep(Duration::from_millis(if ready.len() == 2 {
-                500
-            } else {
-                100
-            }));
+            thread::sleep(Duration::from_millis(50));
         }
     }
 
-    /// Resolve stake membership from the bank. No table supplied by a peer
-    /// becomes usable until it hashes to the registered root for that voter.
-    fn sync(&self, bank: &Bank, epoch: Epoch) -> io::Result<bool> {
-        let range = epoch_range(bank, epoch)?;
-        let Some(stakes) = bank.get_rank_map(range.first_slot()) else {
-            return Ok(false);
-        };
-        let mut complete = true;
-        for (_, voter) in stakes.iter() {
-            let vote = voter.vote_account_pubkey;
-            if registered_root(bank, &vote, epoch).is_none() {
-                complete = false;
-                continue;
-            }
-            if self.blockstore.ax_keys(bank, vote, epoch, None).is_ok() {
-                continue;
-            }
-            if Some(vote) == self.voter {
-                // A missing local table can be in the process of being
-                // restored. Continue polling the other voters in this epoch.
-                let path = self.directory.join(format!("{vote}.{epoch}.ax-public"));
-                if fs::read(path)
-                    .and_then(|bytes| self.blockstore.ax_keys(bank, vote, epoch, Some(&bytes)))
-                    .is_err()
-                {
-                    complete = false;
-                }
-            } else if let Some(bytes) =
-                self.cluster
-                    .pull_ax_table(voter.node_pubkey, vote, epoch, range.public_table_len())
-            {
-                if let Err(err) = self.blockstore.ax_keys(bank, vote, epoch, Some(&bytes)) {
-                    warn!("Rejected Ax gossip table for {vote} epoch {epoch}: {err}");
-                    complete = false;
-                }
+    /// Returns whether the current epoch portion is ready. A short epoch can
+    /// enter the window before the successor registration has been rooted.
+    fn sync(&self, bank: &Bank, window: &mut Window) -> io::Result<bool> {
+        let first_slot = bank.slot().saturating_add(1);
+        let last_slot = window_end(bank, bank.slot());
+        let first = page_at(bank, first_slot);
+        let last = page_at(bank, last_slot);
+        self.blockstore.advance_ax_window(bank.slot());
+        if window.complete == Some((first, last)) {
+            return Ok(true);
+        }
+        window.complete = None;
+        window
+            .ready
+            .retain(|(page, _)| (first..=last).contains(page));
+        // Keep one previous page of signed responses for slightly lagging peers.
+        let trailing = page_at(bank, first_slot.saturating_sub(u64::from(AX_PAGE_SLOTS)));
+        self.cluster.prune_ax_pages(trailing, last);
+        let mut current_ready = true;
+        let mut all_ready = true;
+        for epoch in first.0..=last.0 {
+            let range = epoch_range(bank, epoch)?;
+            let low = if epoch == first.0 { first.1 } else { 0 };
+            let high = if epoch == last.0 {
+                last.1
             } else {
-                complete = false;
+                range.page_count() - 1
+            };
+            let Some(stakes) = bank.get_rank_map(range.first_slot()) else {
+                all_ready = false;
+                current_ready &= epoch != bank.epoch();
+                continue;
+            };
+            for (_, voter) in stakes.iter() {
+                let vote = voter.vote_account_pubkey;
+                if registered_root(bank, &vote, epoch).is_none() {
+                    all_ready = false;
+                    current_ready &= epoch != bank.epoch();
+                    continue;
+                }
+                for page in low..=high {
+                    let id = ((epoch, page), vote);
+                    if window.ready.contains(&id) {
+                        continue;
+                    }
+                    let page_slot = range
+                        .first_slot()
+                        .saturating_add(u64::from(page) * u64::from(AX_PAGE_SLOTS));
+                    let slot = first_slot.max(page_slot);
+                    let result = if Some(vote) == self.voter {
+                        read_page(&self.directory, vote, epoch, range, page).and_then(|bytes| {
+                            self.blockstore.ax_page(bank, vote, slot, Some(&bytes))?;
+                            self.cluster.publish_ax_page(vote, epoch, page, bytes);
+                            Ok(true)
+                        })
+                    } else if self.blockstore.ax_page(bank, vote, slot, None).is_ok() {
+                        Ok(true)
+                    } else if let Some(bytes) = self.cluster.pull_ax_page(
+                        voter.node_pubkey,
+                        vote,
+                        epoch,
+                        page,
+                        range.page_len(page).map_err(io::Error::other)?,
+                    ) {
+                        self.blockstore
+                            .ax_page(bank, vote, slot, Some(&bytes))
+                            .map(|_| true)
+                    } else {
+                        Ok(false)
+                    };
+                    if matches!(result, Ok(true)) {
+                        window.ready.insert(id);
+                    } else {
+                        if let Err(err) = result {
+                            warn!("Rejected Ax page for {vote} epoch={epoch} page={page}: {err}");
+                        }
+                        all_ready = false;
+                        current_ready &= epoch != bank.epoch();
+                    }
+                }
             }
         }
-        Ok(complete)
+        if all_ready {
+            window.complete = Some((first, last));
+            info!(
+                "Ax window ready at_slot={} through={last_slot}",
+                bank.slot()
+            );
+        }
+        Ok(current_ready)
     }
 
     fn prepare_next(&self, bank: &Bank, vote: Pubkey, epoch: Epoch) -> io::Result<[u8; 32]> {
@@ -242,8 +350,8 @@ impl AxService {
             epoch_range(bank, epoch)?,
             registered_root(bank, &vote, epoch),
         )?;
-        self.cluster.publish_ax_table(vote, epoch, keys.to_bytes());
-        info!("Ax table available on gossip vote={vote} epoch={epoch}");
+        save_pages(&self.directory, vote, epoch, &keys)?;
+        info!("Prepared local Ax pages vote={vote} epoch={epoch}");
         Ok(keys.root())
     }
 
@@ -253,7 +361,6 @@ impl AxService {
         let next = epoch
             .checked_add(1)
             .ok_or_else(|| io::Error::other("epoch overflow"))?;
-        self.cluster.prune_ax_tables(epoch.saturating_sub(1));
         let mut rotation = None;
         if let Some(vote) = self.voter {
             let root = self.prepare_next(&bank, vote, next)?;
@@ -329,6 +436,38 @@ mod tests {
         solana_epoch_schedule::EpochSchedule,
         solana_runtime::genesis_utils::create_genesis_config,
     };
+
+    #[test]
+    fn ax_window_never_requests_beyond_the_horizon() {
+        let mut config = create_genesis_config(10_000_000).genesis_config;
+        config.epoch_schedule = EpochSchedule::custom(10_000, 10_000, false);
+        let bank = Bank::new_for_tests(&config);
+        for root in 0..20_000 {
+            let end = window_end(&bank, root);
+            assert!((985..=1_000).contains(&(end - root)));
+            assert_ne!(page_at(&bank, end), page_at(&bank, end + 1));
+        }
+        assert_eq!(window_end(&bank, 0), 991);
+        assert_eq!(window_end(&bank, 9_014), 9_999);
+        assert_eq!(window_end(&bank, 9_015), 10_015);
+        assert_eq!(window_end(&bank, 9_999), 10_991);
+    }
+
+    #[test]
+    fn ax_local_pages_include_short_final_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let vote = Pubkey::new_unique();
+        let range = AxEpoch::new(100, 50).unwrap();
+        let keys = local_table(dir.path(), vote, 2, range, None).unwrap();
+        save_pages(dir.path(), vote, 2, &keys).unwrap();
+        for page in 0..range.page_count() {
+            assert_eq!(
+                read_page(dir.path(), vote, 2, range, page).unwrap(),
+                keys.page_bytes(page).unwrap()
+            );
+        }
+        assert!(read_page(dir.path(), vote, 2, range, range.page_count()).is_err());
+    }
 
     #[test]
     fn restore_checks_registered_root_and_preserves_used_keys() {

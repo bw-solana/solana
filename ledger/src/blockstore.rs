@@ -357,7 +357,7 @@ pub struct Blockstore {
     double_merkle_meta_cf: LedgerColumn<cf::DoubleMerkleMeta>,
     ax_commitment_cf: LedgerColumn<cf::AxCommitment>,
     ax_repairs: Mutex<ax::PendingRepairs>,
-    ax_tables: RwLock<HashMap<(u64, Hash), Arc<agave_votor_messages::ax::AxEpochPublicKeys>>>,
+    ax_pages: RwLock<ax::PageCache>,
     orphans_cf: LedgerColumn<cf::Orphans>,
     duplicate_slots_cf: LedgerColumn<cf::DuplicateSlots>,
 
@@ -807,7 +807,7 @@ impl Blockstore {
             double_merkle_meta_cf,
             ax_commitment_cf,
             ax_repairs: Mutex::default(),
-            ax_tables: RwLock::default(),
+            ax_pages: RwLock::default(),
             meta_cf,
             optimistic_slots_cf,
             perf_samples_cf,

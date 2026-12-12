@@ -4,7 +4,7 @@
 use {
     super::{BlockLocation, Blockstore, BlockstoreError, Result},
     agave_votor_messages::{
-        ax::{AxEpoch, AxEpochPublicKeys, AxMessage, AxSignature},
+        ax::{AxEpoch, AxMessage, AxPage, AxSignature},
         consensus_message::Block,
     },
     solana_account::ReadableAccount,
@@ -14,7 +14,7 @@ use {
     solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
     std::{
-        collections::BTreeMap,
+        collections::{BTreeMap, HashMap},
         fs,
         io::{self, Write},
         sync::Arc,
@@ -65,25 +65,73 @@ impl PendingRepairs {
     }
 }
 
+/// Only the next 1,000 slots belong in the verifier cache. Older votes and
+/// offline replay read and reauthenticate archived pages on demand.
+pub const AX_LOOKAHEAD: Slot = 1_000;
+
+#[derive(Default)]
+pub(super) struct PageCache {
+    pub(super) pages: HashMap<(Epoch, u32, Hash), Arc<AxPage>>,
+    first: Slot,
+    last: Slot,
+}
+
+impl PageCache {
+    fn advance(&mut self, root: Slot) {
+        let first = root.saturating_add(1);
+        let last = root.saturating_add(AX_LOOKAHEAD);
+        if (first, last) == (self.first, self.last) {
+            return;
+        }
+        self.first = first;
+        self.last = last;
+        self.pages.retain(|_, page| {
+            let end = page
+                .first_slot()
+                .saturating_add(page.slot_count() as u64 - 1);
+            if end < first || end > last {
+                return false;
+            }
+            if page.first_slot() < first {
+                Arc::make_mut(page).retain_from(first);
+            }
+            true
+        });
+    }
+}
+
 impl Blockstore {
-    /// The cache key includes the root read from the caller's bank. A table
-    /// cached for a different fork cannot override a missing or changed root.
-    /// Retain the authenticated bytes on disk for offline replay.
-    pub fn ax_keys(
+    pub fn advance_ax_window(&self, root: Slot) {
+        self.ax_pages.write().unwrap().advance(root);
+    }
+
+    /// Pin the requested page to the root in this bank, even on a cache hit.
+    /// Disk pages include the authentication path. In memory keep only the
+    /// active rows and the page header after validating that path.
+    pub fn ax_page(
         &self,
         bank: &Bank,
         vote: Pubkey,
-        epoch: Epoch,
+        slot: Slot,
         received: Option<&[u8]>,
-    ) -> io::Result<Arc<AxEpochPublicKeys>> {
+    ) -> io::Result<Arc<AxPage>> {
+        let epoch = bank.epoch_schedule().get_epoch(slot);
         let root = registered_root(bank, &vote, epoch)
             .ok_or_else(|| io::Error::other("missing or malformed Ax epoch root"))?;
-        let cache_key = (epoch, Hash::new_from_array(root));
-        if let Some(table) = self.ax_tables.read().unwrap().get(&cache_key) {
-            return Ok(table.clone());
+        let range = epoch_range(bank, epoch)?;
+        let page_index = range.page_index(slot).map_err(io::Error::other)?;
+        let cache_key = (epoch, page_index, Hash::new_from_array(root));
+        if received.is_none()
+            && let Some(page) = self.ax_pages.read().unwrap().pages.get(&cache_key)
+            && page.first_slot() <= slot
+        {
+            return Ok(page.clone());
         }
-        let dir = self.ledger_path.join("ax-tables");
-        let path = dir.join(format!("{}.ax-public", cache_key.1));
+        let dir = self
+            .ledger_path
+            .join("ax-pages")
+            .join(cache_key.2.to_string());
+        let path = dir.join(format!("{page_index}.ax-page"));
         let saved;
         let bytes = if let Some(bytes) = received {
             bytes
@@ -91,10 +139,8 @@ impl Blockstore {
             saved = fs::read(&path)?;
             &saved
         };
-        let keys = Arc::new(
-            AxEpochPublicKeys::from_bytes(epoch_range(bank, epoch)?, root, bytes)
-                .map_err(io::Error::other)?,
-        );
+        let mut page =
+            AxPage::from_bytes(range, root, page_index, bytes).map_err(io::Error::other)?;
         if received.is_some() {
             fs::create_dir_all(&dir)?;
             let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
@@ -103,22 +149,39 @@ impl Blockstore {
             tmp.persist(&path).map_err(io::Error::other)?;
             fs::File::open(&dir)?.sync_all()?;
         }
-        let mut cache = self.ax_tables.write().unwrap();
-        cache.retain(|(e, _), _| *e >= bank.epoch().saturating_sub(1));
-        log::info!(
-            "Ax table authenticated vote={vote} epoch={epoch} root={} address={} at_slot={}",
-            cache_key.1,
-            ax_epoch_key_address(&vote, epoch),
-            bank.slot()
-        );
-        let keys = cache.entry(cache_key).or_insert(keys).clone();
-        log::info!(
-            "Ax active cache at_slot={} slots={} bytes={}",
-            bank.slot(),
-            cache.len() * keys.epoch().slots() as usize,
-            cache.len() * keys.epoch().public_table_len()
-        );
-        Ok(keys)
+        let mut cache = self.ax_pages.write().unwrap();
+        let last = page
+            .first_slot()
+            .saturating_add(page.slot_count() as u64 - 1);
+        if slot < cache.first || last > cache.last {
+            return Ok(Arc::new(page));
+        }
+        if page.first_slot() < cache.first {
+            page.retain_from(cache.first);
+        }
+        let page = Arc::new(page);
+        if cache.pages.insert(cache_key, page.clone()).is_none() {
+            log::info!(
+                "Ax page authenticated vote={vote} epoch={epoch} root={} address={} at_slot={} page={page_index} first={} last={last}",
+                cache_key.2,
+                ax_epoch_key_address(&vote, epoch),
+                bank.slot(),
+                page.first_slot(),
+            );
+            if log::log_enabled!(log::Level::Info) {
+                let slots = cache.pages.values().map(|p| p.slot_count()).sum::<usize>();
+                let bytes = cache
+                    .pages
+                    .values()
+                    .map(|p| p.public_bytes())
+                    .sum::<usize>();
+                log::info!(
+                    "Ax active cache at_slot={} slots={slots} bytes={bytes}",
+                    bank.slot()
+                );
+            }
+        }
+        Ok(page)
     }
 
     /// Return at most one overdue commitment, rotating peers on retries.
@@ -166,14 +229,12 @@ impl Blockstore {
         else {
             return Ok(None);
         };
-        let keys = self.ax_keys(
-            bank,
-            leader_vote,
-            bank.epoch_schedule().get_epoch(slot),
-            None,
-        )?;
+        let keys = self.ax_page(bank, leader_vote, slot, None)?;
         let signature = AxSignature::from_bytes(0, &bytes)
-            .and_then(|sig| keys.verify(AxMessage::Notar(block), &sig).map(|()| sig))
+            .and_then(|sig| {
+                keys.verify(AxMessage::Notar(block), &sig, &[])
+                    .map(|()| sig)
+            })
             .map_err(|_| BlockstoreError::InvalidBlockCommitment(slot, "invalid leader Notar"))?;
         Ok(Some(signature))
     }
