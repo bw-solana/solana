@@ -1118,7 +1118,19 @@ impl ClusterInfo {
         .filter_map(|(addr, data)| make_gossip_packet(addr, &data, &self.stats))
         .for_each(|pkt| packet_batch.push(pkt));
         if let Some(ax) = self.ax_gossip.get() {
+            let first = packet_batch.len();
             ax.transmit(self, &mut packet_batch);
+            if packet_batch.len() != first {
+                let bytes = packet_batch
+                    .iter()
+                    .skip(first)
+                    .map(|p| p.meta().size)
+                    .sum::<usize>();
+                debug!(
+                    "Ax gossip sent packets={} bytes={bytes}",
+                    packet_batch.len() - first
+                );
+            }
         }
         if !packet_batch.is_empty()
             && let Err(TrySendError::Full(packet_batch)) = sender.try_send(packet_batch.into())

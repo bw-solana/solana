@@ -111,7 +111,14 @@ impl Blockstore {
             ax_epoch_key_address(&vote, epoch),
             bank.slot()
         );
-        Ok(cache.entry(cache_key).or_insert(keys).clone())
+        let keys = cache.entry(cache_key).or_insert(keys).clone();
+        log::info!(
+            "Ax active cache at_slot={} slots={} bytes={}",
+            bank.slot(),
+            cache.len() * keys.epoch().slots() as usize,
+            cache.len() * keys.epoch().public_table_len()
+        );
+        Ok(keys)
     }
 
     /// Return at most one overdue commitment, rotating peers on retries.
