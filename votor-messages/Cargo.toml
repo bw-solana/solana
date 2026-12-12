@@ -27,6 +27,7 @@ stable-abi = [
 [dependencies]
 agave-feature-set = { workspace = true }
 log = { workspace = true }
+rayon = { workspace = true }
 serde = { workspace = true }
 solana-address = { workspace = true, features = ["curve25519"] }
 solana-bls-signatures = { workspace = true, features = ["bytemuck", "solana-signer-derive"] }
@@ -36,6 +37,7 @@ solana-frozen-abi = { workspace = true, optional = true, features = ["stable-abi
 solana-frozen-abi-macro = { workspace = true, optional = true, features = ["stable-abi"] }
 solana-hash = { workspace = true, features = ["serde", "copy", "decode", "wincode", "atomic"] }
 solana-pubkey = { workspace = true }
+solana-sha256-hasher = { workspace = true, features = ["sha2"] }
 solana-short-vec = { workspace = true, features = ["wincode"] }
 solana-signer-store = { workspace = true }
 thiserror = { workspace = true }
@@ -43,6 +45,7 @@ wincode = { workspace = true }
 
 [dev-dependencies]
 agave-votor-messages = { path = ".", features = ["dev-context-only-utils"] }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

@@ -39,8 +39,14 @@ impl TimerManager {
         event_sender: Sender<VotorEvent>,
         exit: Arc<AtomicBool>,
         validator_exit: Arc<RwLock<Exit>>,
+        quantumglow: bool,
     ) -> Self {
-        let timers = Arc::new(PlRwLock::new(Timers::new(DELTA_TIMEOUT)));
+        let timeout = if quantumglow {
+            DELTA_TIMEOUT.saturating_add(DELTA_TIMEOUT.checked_div(3).unwrap())
+        } else {
+            DELTA_TIMEOUT
+        };
+        let timers = Arc::new(PlRwLock::new(Timers::new(timeout)));
         let handle = {
             let timers = Arc::clone(&timers);
             thread::spawn(move || {
@@ -122,8 +128,13 @@ mod tests {
         let cluster_info = get_cluster_info(Keypair::new());
         let (event_sender, event_receiver) = bounded(1024);
         let exit = Arc::new(AtomicBool::new(false));
-        let timer_manager =
-            TimerManager::new(cluster_info, event_sender, exit.clone(), Arc::default());
+        let timer_manager = TimerManager::new(
+            cluster_info,
+            event_sender,
+            exit.clone(),
+            Arc::default(),
+            false,
+        );
         let delta_block = Duration::from_millis(DEFAULT_MS_PER_SLOT);
         let delta_first_fec_set = delta_block;
         let slot = 52;
@@ -169,8 +180,13 @@ mod tests {
         let cluster_info = get_cluster_info(Keypair::new());
         let (event_sender, event_receiver) = bounded(1024);
         let exit = Arc::new(AtomicBool::new(false));
-        let timer_manager =
-            TimerManager::new(cluster_info, event_sender, exit.clone(), Arc::default());
+        let timer_manager = TimerManager::new(
+            cluster_info,
+            event_sender,
+            exit.clone(),
+            Arc::default(),
+            false,
+        );
 
         let old_slot = 52;
         let old_delta = Duration::from_secs(5);

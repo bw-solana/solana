@@ -17,8 +17,15 @@ use {
 /// Parses a [`ParsedBlockComponent`] from `bytes`, using the same wire format
 /// as [`BlockComponent`].
 pub fn parse<B: Into<Bytes>>(bytes: B) -> Result<ParsedBlockComponent, ParseError> {
-    let bytes: Bytes = bytes.into();
+    parse_component(bytes.into(), false)
+}
 
+/// Parses one component and rejects bytes after its encoding.
+pub fn parse_exact<B: Into<Bytes>>(bytes: B) -> Result<ParsedBlockComponent, ParseError> {
+    parse_component(bytes.into(), true)
+}
+
+fn parse_component(bytes: Bytes, exact: bool) -> Result<ParsedBlockComponent, ParseError> {
     let mut header: &[u8] = bytes.as_ref();
     let entry_count =
         <u64 as SchemaRead<DefaultConfig>>::get(header.by_ref()).map_err(ParseError::EntryCount)?;
@@ -27,8 +34,12 @@ pub fn parse<B: Into<Bytes>>(bytes: B) -> Result<ParsedBlockComponent, ParseErro
     let entry_count_encodes_block_marker = entry_count == 0;
     if entry_count_encodes_block_marker {
         let remaining = &bytes[BlockComponent::ENTRY_COUNT_SIZE..];
-        let marker = wincode::deserialize::<VersionedBlockMarker>(remaining)
-            .map_err(ParseError::BlockMarker)?;
+        let marker = if exact {
+            wincode::deserialize_exact::<VersionedBlockMarker>(remaining)
+        } else {
+            wincode::deserialize::<VersionedBlockMarker>(remaining)
+        }
+        .map_err(ParseError::BlockMarker)?;
         return Ok(ParsedBlockComponent::BlockMarker(marker));
     }
 
@@ -126,10 +137,11 @@ pub fn parse<B: Into<Bytes>>(bytes: B) -> Result<ParsedBlockComponent, ParseErro
     }
 
     if offset != bytes.len()
-        && entry_views
-            .iter()
-            .flat_map(|entry| &entry.transactions)
-            .any(|tx| matches!(tx.version(), TransactionVersion::V2))
+        && (exact
+            || entry_views
+                .iter()
+                .flat_map(|entry| &entry.transactions)
+                .any(|tx| matches!(tx.version(), TransactionVersion::V2)))
     {
         return Err(ParseError::TrailingBytes);
     }
@@ -182,7 +194,7 @@ pub enum ParseError {
         error: TransactionViewError,
     },
 
-    #[error("trailing bytes after a v2 transaction entry batch")]
+    #[error("trailing bytes after an entry batch")]
     TrailingBytes,
 
     #[error("failed to deserialize block marker: {0}")]

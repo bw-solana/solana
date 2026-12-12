@@ -11,6 +11,8 @@ pub enum BlockstoreError {
     ShredForIndexExists,
     #[error("invalid shred data: {0}")]
     InvalidShredData(String),
+    #[error("invalid Quantumglow commitment for slot {0}: {1}")]
+    InvalidBlockCommitment(Slot, &'static str),
     #[error("RocksDB error: {0}")]
     RocksDb(#[from] rocksdb::Error),
     #[error("slot is not rooted")]

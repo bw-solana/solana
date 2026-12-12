@@ -45,6 +45,7 @@
 //! ```
 use {
     crate::{
+        ax_votor::AxVotor,
         commitment::CommitmentAggregationData,
         consensus_metrics::ConsensusMetrics,
         consensus_pool_service::{
@@ -66,6 +67,7 @@ use {
     agave_bls_sigverify::{
         generated_cert_types::GeneratedCertTypes,
         metric_types::{ConsensusMetricsEventReceiver, ConsensusMetricsEventSender},
+        pubkeys::VerifiedVotorSlotsMessage,
         rewards::RewardInput,
         sig_verified_messages::SigVerifiedBatch,
     },
@@ -73,7 +75,8 @@ use {
         certificate::Certificate,
         consensus_message::{Block, VoteMessage},
     },
-    crossbeam_channel::{Receiver, Sender},
+    agave_votor_transport::endpoint::Datagram,
+    crossbeam_channel::{Receiver, Sender, never},
     parking_lot::RwLock as PlRwLock,
     smallvec::SmallVec,
     solana_clock::Slot,
@@ -93,7 +96,10 @@ use {
     solana_validator_exit::Exit,
     std::{
         collections::HashMap,
-        sync::{Arc, RwLock, atomic::AtomicBool},
+        sync::{
+            Arc, RwLock,
+            atomic::{AtomicBool, AtomicU64},
+        },
         thread::{self, JoinHandle},
         time::Duration,
     },
@@ -128,6 +134,9 @@ pub struct VotorConfig {
     pub vote_history: VoteHistory,
     pub vote_history_storage: Arc<dyn VoteHistoryStorage>,
     pub generated_cert_types: Arc<GeneratedCertTypes>,
+    pub ax: Option<Arc<AxVotor>>,
+    pub ax_peer_receiver: Receiver<Datagram>,
+    pub ax_repair_sender: Option<EvictingSender<VerifiedVotorSlotsMessage>>,
 
     // Shared state
     pub authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
@@ -138,6 +147,7 @@ pub struct VotorConfig {
     pub alpenglow_slot_clock: SharedAlpenglowSlotClock,
     pub consensus_metrics_sender: ConsensusMetricsEventSender,
     pub highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
+    pub highest_finalized_slot: Arc<AtomicU64>,
     pub bank_forks_controller: Arc<dyn BankForksController>,
 
     // Senders / Notifiers
@@ -213,7 +223,11 @@ impl Votor {
             consensus_metrics_sender,
             consensus_metrics_receiver,
             generated_cert_types,
+            ax,
+            ax_peer_receiver,
+            ax_repair_sender,
             highest_finalized,
+            highest_finalized_slot,
             bank_forks_controller,
             own_votes_receiver,
             footer_certs_receiver,
@@ -226,6 +240,7 @@ impl Votor {
         // Get the sharable root bank
         let sharable_banks = bank_forks.read().unwrap().sharable_banks();
 
+        let pool_highest_parent_ready = highest_parent_ready.clone();
         let shared_context = SharedContext {
             blockstore: blockstore.clone(),
             bank_forks,
@@ -239,6 +254,7 @@ impl Votor {
         };
 
         let voting_context = VotingContext {
+            ax: ax.clone(),
             cluster_info: cluster_info.clone(),
             leader_schedule: leader_schedule_cache.clone(),
             vote_history,
@@ -266,6 +282,7 @@ impl Votor {
             event_sender.clone(),
             exit.clone(),
             validator_exit.clone(),
+            ax.is_some(),
         )));
 
         let event_handler_context = EventHandlerContext {
@@ -283,6 +300,11 @@ impl Votor {
         let root_bank = sharable_banks.root();
 
         let consensus_pool_context = ConsensusPoolContext {
+            ax_own_receiver: ax.as_ref().map_or_else(never, |ax| ax.receiver()),
+            ax_peer_receiver,
+            ax_repair_sender,
+            ax,
+
             exit: exit.clone(),
             validator_exit,
             generated_cert_types,
@@ -291,6 +313,7 @@ impl Votor {
             sharable_banks: sharable_banks.clone(),
             leader_schedule_cache: leader_schedule_cache.clone(),
             vote_history_highest_parent_ready,
+            highest_parent_ready: pool_highest_parent_ready,
             consensus_message_receiver,
             footer_certs_receiver,
             own_votes_receiver,
@@ -298,6 +321,7 @@ impl Votor {
             event_sender,
             repair_event_sender,
             highest_finalized,
+            highest_finalized_slot,
             staked_status: StakedStatus::new(&root_bank, &cluster_info),
         };
 

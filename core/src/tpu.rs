@@ -24,6 +24,7 @@ use {
     agave_votor::{event::VotorEventSender, slot_clock::SharedAlpenglowSlotClock},
     agave_xdp::transmitter::XdpSender,
     crossbeam_channel::{Receiver, bounded},
+    solana_entry::block_commitment::BlockCommitmentKeypair,
     solana_gossip::cluster_info::ClusterInfo,
     solana_keypair::Keypair,
     solana_ledger::{blockstore::Blockstore, entry_notifier_service::EntryNotifierSender},
@@ -123,6 +124,7 @@ impl Tpu {
         scheduler_bindings: Option<(PathBuf, mpsc::Sender<BankingControlMsg>)>,
         cancel: CancellationToken,
         votor_event_sender: VotorEventSender,
+        block_commitment_keypair: Option<Arc<BlockCommitmentKeypair>>,
     ) -> Self {
         let TpuSockets {
             broadcast: broadcast_sockets,
@@ -270,7 +272,7 @@ impl Tpu {
                 (entry_receiver, None)
             };
 
-        let broadcast_stage = BroadcastStage::new(
+        let broadcast_stage = BroadcastStage::new_with_block_commitment(
             broadcast_sockets,
             cluster_info.clone(),
             entry_receiver,
@@ -281,6 +283,7 @@ impl Tpu {
             shred_version,
             turbine_xdp_sender,
             votor_event_sender,
+            block_commitment_keypair,
         );
 
         let mut key_notifiers = key_notifiers.write().unwrap();

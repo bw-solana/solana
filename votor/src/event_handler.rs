@@ -358,8 +358,8 @@ impl EventHandler {
                     &mut local_context.received_shred,
                     &mut local_context.stats,
                 );
-                if let Some(parent_block) =
-                    Self::add_missing_parent_ready(block, ctx, vctx, local_context)
+                if vctx.ax.is_none()
+                    && let Some(parent_block) = Self::add_missing_parent_ready(block, ctx, vctx, local_context)
                 {
                     Self::handle_parent_ready_event(
                         slot,
@@ -950,6 +950,10 @@ impl EventHandler {
         voting_context: &mut VotingContext,
         votes: &mut Vec<BLSOp>,
     ) -> Result<(), VoteError> {
+        if let Some(ax) = &voting_context.ax {
+            ax.refresh(voting_context.sharable_banks.root().slot());
+            return Ok(());
+        }
         let mut refreshed_votes = Vec::new();
         for vote in voting_context
             .vote_history
@@ -1241,6 +1245,7 @@ mod tests {
             event_sender,
             exit,
             Arc::default(),
+            false,
         )));
         let blockstore = Arc::new(
             Blockstore::open_with_options(
@@ -1279,6 +1284,7 @@ mod tests {
         let mut vote_history = VoteHistory::new(my_node_keypair.pubkey(), 0);
         vote_history.initialize_genesis(Block::default());
         let voting_context = VotingContext {
+            ax: None,
             cluster_info: cluster_info.clone(),
             identity_keypair: Arc::new(my_node_keypair.insecure_clone()),
             sharable_banks: bank_forks.read().unwrap().sharable_banks(),

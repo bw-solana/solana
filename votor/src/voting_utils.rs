@@ -1,5 +1,6 @@
 use {
     crate::{
+        ax_votor::AxVotor,
         commitment::CommitmentAggregationData,
         common::nonblocking_send,
         vote_history::{VoteHistory, VoteHistoryError},
@@ -11,6 +12,7 @@ use {
         rewards::{RewardInput, rewards_wants_vote},
     },
     agave_votor_messages::{
+        ax::AxMessage,
         consensus_message::{BLS_KEYPAIR_DERIVE_SEED, VoteMessage},
         vote::Vote,
         wire::get_vote_payload_to_sign,
@@ -123,6 +125,7 @@ pub(crate) struct VotingContext {
     // The BLS keypair should always change with authorized_voter_keypairs.
     pub(crate) derived_bls_keypairs: HashMap<Pubkey, Arc<BLSKeypair>>,
     pub(crate) own_vote_sender: EvictingSender<VoteMessage>,
+    pub(crate) ax: Option<Arc<AxVotor>>,
     pub(crate) own_reward_sender: Sender<RewardInput>,
     pub(crate) bls_sender: Sender<BLSOp>,
     pub(crate) commitment_sender: Sender<CommitmentAggregationData>,
@@ -292,6 +295,16 @@ pub(crate) fn insert_vote_and_create_bls_message(
     // Update and save the vote history
     context.vote_history.add_vote(vote);
 
+    if context.ax.is_some() {
+        let saved_vote_history =
+            SavedVoteHistory::new(&context.vote_history, &context.identity_keypair)?;
+        context
+            .vote_history_storage
+            .store(&SavedVoteHistoryVersions::from(saved_vote_history))?;
+        create_and_send_own_vote_message(vote, context, true)?;
+        return Ok(None);
+    }
+
     let Some(vote_msg) =
         create_and_send_own_vote_message(vote, context, /* respect_wait_to_vote */ true)?
     else {
@@ -315,6 +328,22 @@ pub(crate) fn create_and_send_own_vote_message(
     context: &mut VotingContext,
     respect_wait_to_vote: bool,
 ) -> Result<Option<VoteMessage>, VoteError> {
+    if let Some(ax) = &context.ax {
+        if let Some(message) = AxMessage::from_vote(vote)
+            && (!respect_wait_to_vote
+                || context
+                    .wait_to_vote_slot
+                    .is_none_or(|slot| slot <= vote.slot()))
+            && let Err(error) = ax.publish(
+                &context.sharable_banks.root(),
+                &context.cluster_info.id(),
+                message,
+            )
+        {
+            warn!("Failed to publish Ax vote {message:?}: {error}");
+        }
+        return Ok(None);
+    }
     let vote_msg = match create_vote_message(vote, context, respect_wait_to_vote) {
         Ok(vote_msg) => vote_msg,
         Err(e) => {
@@ -443,6 +472,7 @@ mod tests {
         let consensus_metrics_sender = bounded(1024).0;
         let (own_reward_aggregates_sender, own_reward_aggregates_receiver) = bounded(1024);
         let voting_context = VotingContext {
+            ax: None,
             cluster_info,
             vote_history: VoteHistory::new(my_keys.node_keypair.pubkey(), 0),
             vote_account_pubkey: my_keys.vote_keypair.pubkey(),

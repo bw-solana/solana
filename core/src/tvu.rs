@@ -26,6 +26,7 @@ use {
     },
     agave_jemalloc::jemalloc::Arena,
     agave_votor::{
+        ax_votor::AxVotor,
         event::{LatestSwitchRequest, LeaderWindowInfo, VotorEventReceiver, VotorEventSender},
         peer_list_updater::PeerListService,
         slot_clock::SharedAlpenglowSlotClock,
@@ -37,8 +38,12 @@ use {
     agave_votor_messages::consensus_message::Block,
     agave_votor_transport::{PeerList, endpoint::QuicDatagramEndpoint},
     arc_swap::ArcSwap,
-    crossbeam_channel::{Receiver, Sender, bounded, unbounded},
+    crossbeam_channel::{Receiver, Sender, bounded, never, unbounded},
+    solana_account::ReadableAccount,
     solana_clock::Slot,
+    solana_entry::block_commitment::{
+        COMMITMENT_REGISTRY_OWNER, commitment_config_address, commitment_enabled,
+    },
     solana_geyser_plugin_manager::block_metadata_notifier_interface::BlockMetadataNotifierArc,
     solana_gossip::cluster_info::ClusterInfo,
     solana_keypair::Keypair,
@@ -74,7 +79,11 @@ use {
         collections::{HashMap, HashSet},
         net::{SocketAddr, UdpSocket},
         num::NonZeroUsize,
-        sync::{Arc, RwLock, atomic::AtomicBool},
+        path::PathBuf,
+        sync::{
+            Arc, RwLock,
+            atomic::{AtomicBool, AtomicU64},
+        },
         thread::{self, JoinHandle},
     },
     tokio::{
@@ -134,6 +143,7 @@ pub struct TvuConfig {
     pub turbine_xdp_sender: Option<TurbineXdpSender>,
     pub repair_xdp_sender: Option<PinnedXdpSender>,
     pub(crate) replay_arena: Option<Arena>,
+    pub(crate) ax_key_directory: Option<PathBuf>,
 }
 
 impl Default for TvuConfig {
@@ -150,6 +160,7 @@ impl Default for TvuConfig {
             turbine_xdp_sender: None,
             repair_xdp_sender: None,
             replay_arena: None,
+            ax_key_directory: None,
         }
     }
 }
@@ -164,6 +175,7 @@ pub struct AlpenglowInitializationState {
     pub replay_highest_frozen: Arc<ReplayHighestFrozen>,
     pub highest_parent_ready: Arc<RwLock<(Slot, Block)>>,
     pub highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
+    pub highest_finalized_slot: Arc<AtomicU64>,
     pub bank_forks_controller: Arc<dyn BankForksController>,
     pub bank_forks_controller_receiver: BankForksCommandReceiver,
 
@@ -251,6 +263,7 @@ impl Tvu {
             votor_client_socket,
             votor_peer_overrides,
             highest_finalized,
+            highest_finalized_slot,
         } = votor_init;
 
         let (consensus_message_sender, consensus_message_receiver) =
@@ -318,6 +331,40 @@ impl Tvu {
                 peer_list_service.key_updater(),
             );
         }
+        let root_bank = sharable_banks.root();
+        let ax = match root_bank.get_account(&commitment_config_address()) {
+            Some(account) if *account.owner() == COMMITMENT_REGISTRY_OWNER => {
+                if !commitment_enabled(account.owner(), account.data()) {
+                    return Err("invalid Quantumglow genesis configuration".into());
+                }
+                if !migration_status.is_alpenglow_enabled() {
+                    return Err("Quantumglow requires Alpenglow activated at genesis".into());
+                }
+                let directory = tvu_config
+                    .ax_key_directory
+                    .clone()
+                    .ok_or("Quantumglow genesis requires --ax-key-directory")?;
+                let local_vote_account = (!authorized_voter_keypairs.read().unwrap().is_empty())
+                    .then_some(*vote_account);
+                let ax = AxVotor::new(
+                    directory,
+                    local_vote_account,
+                    tvu_config.shred_version,
+                    votor_egress.clone(),
+                )
+                .map_err(|error| format!("Ax configuration: {error}"))?;
+                ax.validate_local(&root_bank)
+                    .map_err(|error| format!("Ax signing state: {error}"))?;
+                Some(Arc::new(ax))
+            }
+            _ => None,
+        };
+        let (bls_ingress_receiver, ax_peer_receiver) = if ax.is_some() {
+            (never(), votor_ingress_receiver)
+        } else {
+            (votor_ingress_receiver, never())
+        };
+        let ax_repair_sender = ax.as_ref().map(|_| verified_voter_slots_sender.clone());
         let votor_ban_sender = endpoint.ban_sender();
         let bls_sigverifier = bls_sigverifier::spawn_service(
             exit.clone(),
@@ -331,8 +378,12 @@ impl Tvu {
                 generated_cert_types: generated_cert_types.clone(),
             },
             SigVerifierChannels::new(
-                votor_ingress_receiver,
-                certificate_receiver,
+                bls_ingress_receiver,
+                if ax.is_some() {
+                    never()
+                } else {
+                    certificate_receiver
+                },
                 verified_voter_slots_sender,
                 reward_aggregates_sender.clone(),
                 consensus_message_sender,
@@ -454,6 +505,9 @@ impl Tvu {
         let (footer_certs_sender, footer_certs_receiver) = bounded(MAX_ALPENGLOW_PACKET_NUM);
 
         let votor_config = VotorConfig {
+            ax,
+            ax_peer_receiver,
+            ax_repair_sender,
             exit: exit.clone(),
             validator_exit,
             vote_account: *vote_account,
@@ -469,6 +523,7 @@ impl Tvu {
             alpenglow_slot_clock,
             consensus_metrics_sender,
             highest_finalized: highest_finalized.clone(),
+            highest_finalized_slot,
             bank_forks_controller,
             bls_sender: bls_sender.clone(),
             commitment_sender: votor_commitment_sender.clone(),
@@ -749,6 +804,7 @@ pub mod tests {
             outstanding_repair_requests,
             None, // slot_status_notifier
             AlpenglowInitializationState {
+                highest_finalized_slot: Arc::default(),
                 alpenglow_slot_clock: SharedAlpenglowSlotClock::default(),
                 leader_window_info_sender,
                 optimistic_parent_sender,

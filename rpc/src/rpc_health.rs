@@ -1,10 +1,9 @@
 use {
     crate::optimistically_confirmed_bank_tracker::OptimisticallyConfirmedBank,
     solana_clock::Slot,
-    solana_runtime::validated_block_finalization::ValidatedBlockFinalizationCert,
     std::sync::{
         Arc, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -17,7 +16,7 @@ pub enum RpcHealthStatus {
 
 pub struct RpcHealth {
     optimistically_confirmed_bank: Arc<RwLock<OptimisticallyConfirmedBank>>,
-    highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
+    highest_finalized_slot: Arc<AtomicU64>,
     health_check_slot_distance: u64,
     override_health_check: Arc<AtomicBool>,
     #[cfg(test)]
@@ -27,13 +26,13 @@ pub struct RpcHealth {
 impl RpcHealth {
     pub fn new(
         optimistically_confirmed_bank: Arc<RwLock<OptimisticallyConfirmedBank>>,
-        highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
+        highest_finalized_slot: Arc<AtomicU64>,
         health_check_slot_distance: u64,
         override_health_check: Arc<AtomicBool>,
     ) -> Self {
         Self {
             optimistically_confirmed_bank,
-            highest_finalized,
+            highest_finalized_slot,
             health_check_slot_distance,
             override_health_check,
             #[cfg(test)]
@@ -42,11 +41,8 @@ impl RpcHealth {
     }
 
     fn highest_finalized_slot(&self) -> Option<Slot> {
-        self.highest_finalized
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|cert| cert.block().slot)
+        let slot = self.highest_finalized_slot.load(Ordering::Relaxed);
+        (slot != 0).then_some(slot)
     }
 
     pub fn check(&self) -> RpcHealthStatus {
@@ -113,11 +109,6 @@ impl RpcHealth {
 pub mod tests {
     use {
         super::*,
-        agave_votor_messages::{
-            certificate::{CertSignature, FastFinalizeCert},
-            consensus_message::Block,
-        },
-        solana_bls_signatures::{BLS_SIGNATURE_AFFINE_SIZE, Signature as BLSSignature},
         solana_ledger::genesis_utils::{GenesisConfigInfo, create_genesis_config},
         solana_runtime::{
             bank::{Bank, SlotLeader},
@@ -132,7 +123,7 @@ pub mod tests {
         let bank_forks = BankForks::new_rw_arc(bank);
         let optimistically_confirmed_bank =
             OptimisticallyConfirmedBank::locked_from_bank_forks_root(&bank_forks);
-        let highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>> = Arc::default();
+        let highest_finalized_slot = Arc::new(AtomicU64::default());
         let bank0 = bank_forks.read().unwrap().root_bank();
         assert!(bank0.slot() == 0);
 
@@ -140,7 +131,7 @@ pub mod tests {
         let override_health_check = Arc::new(AtomicBool::new(true));
         let health = RpcHealth::new(
             optimistically_confirmed_bank.clone(),
-            highest_finalized.clone(),
+            highest_finalized_slot.clone(),
             health_check_slot_distance,
             override_health_check.clone(),
         );
@@ -154,17 +145,7 @@ pub mod tests {
         assert_eq!(health.check(), RpcHealthStatus::Unknown);
 
         // Votor's highest finalized slot determines the cluster tip.
-        *highest_finalized.write().unwrap() =
-            Some(ValidatedBlockFinalizationCert::from_validated_fast(
-                FastFinalizeCert {
-                    block: Block::new_unique(30),
-                    signature: CertSignature {
-                        signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
-                        bitmap: vec![0, 0, 0],
-                    },
-                },
-                &bank0,
-            ));
+        highest_finalized_slot.store(30, Ordering::Relaxed);
         assert_eq!(health.check(), RpcHealthStatus::Behind { num_slots: 30 });
 
         let bank20 = Arc::new(Bank::new_from_parent(bank0, SlotLeader::default(), 20));

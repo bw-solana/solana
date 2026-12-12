@@ -36,7 +36,6 @@ use {
     solana_runtime::{
         bank_forks::BankForks, commitment::BlockCommitmentCache,
         prioritization_fee_cache::PrioritizationFeeCache,
-        validated_block_finalization::ValidatedBlockFinalizationCert,
     },
     solana_send_transaction_service::{
         send_transaction_service::{self, SendTransactionService},
@@ -477,7 +476,7 @@ pub struct JsonRpcServiceConfig<'a> {
     pub exit: Arc<AtomicBool>,
     pub override_health_check: Arc<AtomicBool>,
     pub optimistically_confirmed_bank: Arc<RwLock<OptimisticallyConfirmedBank>>,
-    pub highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
+    pub highest_finalized_slot: Arc<AtomicU64>,
     pub send_transaction_service_config: send_transaction_service::Config,
     pub max_slots: Arc<MaxSlots>,
     pub leader_schedule_cache: Arc<LeaderScheduleCache>,
@@ -546,7 +545,7 @@ impl JsonRpcService {
             config.exit,
             config.override_health_check,
             config.optimistically_confirmed_bank,
-            config.highest_finalized,
+            config.highest_finalized_slot,
             config.send_transaction_service_config,
             config.max_slots,
             config.leader_schedule_cache,
@@ -575,7 +574,7 @@ impl JsonRpcService {
         exit: Arc<AtomicBool>,
         override_health_check: Arc<AtomicBool>,
         optimistically_confirmed_bank: Arc<RwLock<OptimisticallyConfirmedBank>>,
-        highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
+        highest_finalized_slot: Arc<AtomicU64>,
         send_transaction_service_config: send_transaction_service::Config,
         max_slots: Arc<MaxSlots>,
         leader_schedule_cache: Arc<LeaderScheduleCache>,
@@ -592,7 +591,7 @@ impl JsonRpcService {
 
         let health = Arc::new(RpcHealth::new(
             Arc::clone(&optimistically_confirmed_bank),
-            highest_finalized,
+            highest_finalized_slot,
             config.health_check_slot_distance,
             override_health_check,
         ));

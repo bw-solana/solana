@@ -1,6 +1,8 @@
 //! Defines ConsensusPool to store received and generated votes and certificates.
 use {
     crate::{
+        ax_pool::AxPool,
+        ax_votor::VerifiedAxMessage,
         consensus_pool::{
             parent_ready_tracker::{ParentReady, ParentReadyTracker},
             slot_stake_counters::SlotStakeCounters,
@@ -10,14 +12,18 @@ use {
         consensus_pool_service::{PoolMessage, PoolVote},
         event::{FinalizationType, VotorEvent},
     },
-    agave_bls_sigverify::generated_cert_types::GeneratedCertTypes,
+    agave_bls_sigverify::{
+        bls_sigverifier::MAX_VOTE_SLOT_DISTANCE_FROM_ROOT, generated_cert_types::GeneratedCertTypes,
+    },
     agave_votor_messages::{
+        ax::AxMessage,
         certificate::{
             CertSignature, Certificate, CertificateType, FastFinalizeCert, FinalizeCert, NotarCert,
         },
         consensus_message::Block,
         finalized_slot::FinalizedSlot,
-        stake::Stake,
+        stake::{NonZeroStake, Stake},
+        vote::Vote,
     },
     log::trace,
     solana_clock::Slot,
@@ -63,6 +69,7 @@ pub(crate) struct ConsensusPool {
     cluster_info: Arc<ClusterInfo>,
     // Vote pools to do bean counting for votes.
     vote_pools: VotePools,
+    ax_pool: AxPool,
     /// Completed certificates
     completed_certificates: BTreeMap<CertificateType, Arc<Certificate>>,
     /// Set of certs that the pool has generated itself.  Used to inform the bls sigverifier so it
@@ -101,6 +108,7 @@ impl ConsensusPool {
         Self {
             cluster_info,
             vote_pools: VotePools::new(root.slot()),
+            ax_pool: AxPool::default(),
             completed_certificates: BTreeMap::new(),
             highest_finalized_slot_cert: None,
             parent_ready_tracker,
@@ -329,6 +337,77 @@ impl ConsensusPool {
         Ok(new_cert)
     }
 
+    pub(crate) fn add_ax_message(
+        &mut self,
+        root_bank: &Bank,
+        verified: VerifiedAxMessage,
+        events: &mut Vec<VotorEvent>,
+    ) -> Vec<AxMessage> {
+        let VerifiedAxMessage {
+            message,
+            rank,
+            ordinal,
+            stake,
+            total_stake,
+            is_own,
+        } = verified;
+        let slot = message.slot();
+        if slot < root_bank.slot()
+            || slot
+                > root_bank
+                    .slot()
+                    .saturating_add(MAX_VOTE_SLOT_DISTANCE_FROM_ROOT)
+        {
+            return Vec::new();
+        }
+        let Some(nonzero_total) = NonZeroStake::new(total_stake) else {
+            return Vec::new();
+        };
+
+        let update = self.ax_pool.add(message, rank, ordinal, stake, total_stake);
+        if let Some(vote_stake) = update.primary_vote_stake {
+            let vote = match message {
+                AxMessage::Notar(block) => Vote::new_notarization_vote(block),
+                AxMessage::Skip(slot) => Vote::new_skip_vote(slot),
+                _ => unreachable!("the message is a primary vote"),
+            };
+            self.slot_stake_counters_map
+                .entry(slot)
+                .or_insert_with(|| SlotStakeCounters::new(nonzero_total))
+                .add_vote(
+                    &vote,
+                    Stake(vote_stake),
+                    is_own,
+                    events,
+                    &mut self.pending_safe_to_notar,
+                    &mut self.stats,
+                );
+        }
+        if let Some(block) = update.weak_notar {
+            events.push(VotorEvent::BlockNotarized(block));
+        }
+        if let Some(block) = update.weak_notar_fallback {
+            events.push(VotorEvent::BlockNotarFallback(block));
+        }
+        if let Some(block) = update.strong_parent
+            && (block.slot > root_bank.slot() || root_bank.block_id() == Some(block.block_id))
+        {
+            self.parent_ready_tracker
+                .add_ax_strong_parent(block, events);
+        }
+        if let Some(slot) = update.strong_skip {
+            self.parent_ready_tracker.add_new_skip(slot, events);
+        }
+        if let Some((block, finalization_type)) = update.finalized {
+            events.push(VotorEvent::Finalized {
+                block,
+                finalization_type,
+            });
+        }
+
+        update.approval.into_iter().collect()
+    }
+
     fn add_certs(
         &mut self,
         root_bank: &Bank,
@@ -392,7 +471,10 @@ impl ConsensusPool {
 
     /// Get the highest finalized slot (slow or fast)
     pub(crate) fn highest_finalized_slot(&self) -> Option<FinalizedSlot> {
-        self.highest_finalized_slot_cert.as_ref().map(|c| c.slot())
+        self.highest_finalized_slot_cert
+            .as_ref()
+            .map(|c| c.slot())
+            .max(self.ax_pool.highest_finalized_slot())
     }
 
     #[cfg(test)]
@@ -460,8 +542,10 @@ impl ConsensusPool {
     /// Checks if a specific block has a NotarizeFallback certificate (or stronger).
     /// This is used for verifying that an intrawindow block's parent has been certified.
     pub(crate) fn block_has_notar_fallback_or_stronger(&self, block: Block) -> bool {
-        self.parent_ready_tracker
-            .has_notar_fallback_or_stronger(block)
+        self.ax_pool.has_weak_notar_fallback(block)
+            || self
+                .parent_ready_tracker
+                .has_notar_fallback_or_stronger(block)
     }
 
     /// Takes the pending safe-to-notar blocks that need parent verification.
@@ -524,6 +608,7 @@ impl ConsensusPool {
             .retain(|c, _| c.slot() >= root_slot);
         self.generated_cert_types.prune(root_slot);
         self.vote_pools.purge(root_slot);
+        self.ax_pool.prune(root_slot);
         self.slot_stake_counters_map = self.slot_stake_counters_map.split_off(&root_slot);
         self.parent_ready_tracker.set_root(root_slot);
         self.pending_safe_to_notar

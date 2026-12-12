@@ -3,11 +3,16 @@ use {
     clap::{Arg, ArgMatches, value_t},
     solana_clap_utils::{hidden_unless_forced, input_validators::is_parsable},
     solana_core::validator::ValidatorTpuConfig,
+    solana_entry::block_commitment::BlockCommitmentKeypair,
     solana_streamer::{
         nonblocking::swqos::SwQosConfig,
         quic::{QuicStreamerConfig, SwQosQuicStreamerConfig},
     },
-    std::error::Error,
+    std::{
+        error::Error,
+        path::{Path, PathBuf},
+        sync::Arc,
+    },
 };
 
 pub(crate) fn new_config(
@@ -74,11 +79,26 @@ pub(crate) fn new_config(
         tpu_quic_server_config,
         tpu_fwd_quic_server_config,
         sigverify_threads: num_threads.tpu_sigverify_threads,
+        block_commitment_keypair: matches
+            .value_of("block_commitment_keypair")
+            .map(|path| BlockCommitmentKeypair::read(Path::new(path)).map(Arc::new))
+            .transpose()?,
+        ax_key_directory: matches.value_of("ax_key_directory").map(PathBuf::from),
     })
 }
 
 pub(crate) fn args(default_args: &DefaultArgs) -> Vec<Arg<'_, '_>> {
     vec![
+        Arg::with_name("ax_key_directory")
+            .long("ax-key-directory")
+            .value_name("PATH")
+            .takes_value(true)
+            .help("Directory with Ax epoch public keys and the local voter's signing state"),
+        Arg::with_name("block_commitment_keypair")
+            .long("block-commitment-keypair")
+            .value_name("PATH")
+            .takes_value(true)
+            .help("SLH-DSA keypair for a Quantumglow genesis registry"),
         Arg::with_name("tpu_max_connections_per_ipaddr_per_minute")
             .long("tpu-max-connections-per-ipaddr-per-minute")
             .takes_value(true)

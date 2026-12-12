@@ -8,10 +8,18 @@ use {
     crate::cluster_nodes::ClusterNodesCache,
     agave_votor::event::VotorEventSender,
     agave_votor_messages::consensus_message::{Block, BlockId},
+    solana_account::ReadableAccount,
     solana_cost_model::shred_limit::{
         DEFAULT_MAX_CODE_SHREDS_PER_SLOT, DEFAULT_MAX_DATA_SHREDS_PER_SLOT,
     },
-    solana_entry::block_component::{BlockComponent, VersionedBlockMarker, VersionedUpdateParent},
+    solana_entry::{
+        block_commitment::{
+            BlockBodyHasher, BlockCommitmentKeypair, COMMITMENT_REGISTRY_OWNER, append_commitment,
+            commitment_config_address, commitment_enabled, commitment_key_address,
+            parse_registered_key,
+        },
+        block_component::{BlockComponent, VersionedBlockMarker, VersionedUpdateParent},
+    },
     solana_hash::Hash,
     solana_keypair::Keypair,
     solana_ledger::{
@@ -20,6 +28,7 @@ use {
     },
     solana_runtime::bank::Bank,
     solana_sha256_hasher::hashv,
+    solana_signer::Signer,
     solana_time_utils::AtomicInterval,
     std::{collections::VecDeque, sync::RwLock},
 };
@@ -42,6 +51,9 @@ pub struct StandardBroadcastRun {
     chained_merkle_root: Hash,
     carryover_message: Option<WorkingBankMessage>,
     double_merkle_leaves: Vec<Hash>,
+    block_commitment_keypair: Option<Arc<BlockCommitmentKeypair>>,
+    block_body_hasher: Option<BlockBodyHasher>,
+    rejected_block_commitment_slot: Option<Slot>,
     next_shred_index: u32,
     next_code_index: u32,
     // If last_tick_height has reached bank.max_tick_height() for this slot
@@ -88,6 +100,9 @@ impl StandardBroadcastRun {
             chained_merkle_root: Hash::default(),
             double_merkle_leaves: vec![],
             carryover_message: None,
+            block_commitment_keypair: None,
+            block_body_hasher: None,
+            rejected_block_commitment_slot: None,
             next_shred_index: 0,
             next_code_index: 0,
             completed: true,
@@ -105,6 +120,13 @@ impl StandardBroadcastRun {
             max_code_shreds_per_slot: DEFAULT_MAX_CODE_SHREDS_PER_SLOT,
             broadcast_blacklist: VecDeque::new(),
         }
+    }
+
+    pub(super) fn set_block_commitment_keypair(
+        &mut self,
+        keypair: Option<Arc<BlockCommitmentKeypair>>,
+    ) {
+        self.block_commitment_keypair = keypair;
     }
 
     fn is_broadcast_blacklisted(&self, slot: Slot) -> bool {
@@ -126,6 +148,7 @@ impl StandardBroadcastRun {
     /// reinitialize any necessary state and stats.
     fn reinitialize_state(
         &mut self,
+        keypair: &Keypair,
         blockstore: &Blockstore,
         bank: &Bank,
         process_stats: &mut ProcessShredsStats,
@@ -141,6 +164,31 @@ impl StandardBroadcastRun {
         let parent_block_id = parent_bank
             .block_id()
             .expect("All banks frozen (including snapshot banks) must have a block id");
+
+        let config = bank
+            .get_account(&commitment_config_address())
+            .filter(|account| *account.owner() == COMMITMENT_REGISTRY_OWNER);
+        let block_body_hasher = if let Some(config) = config {
+            if !commitment_enabled(config.owner(), config.data()) {
+                self.rejected_block_commitment_slot = Some(bank.slot());
+                return Err(Error::InvalidBlockCommitmentConfig(bank.slot()));
+            }
+            let leader = bank.leader_id();
+            let registered_key = bank
+                .get_account(&commitment_key_address(leader))
+                .and_then(|account| parse_registered_key(account.owner(), account.data()));
+            let key_matches = self
+                .block_commitment_keypair
+                .as_ref()
+                .is_some_and(|keypair| registered_key == Some(keypair.verifying_key()));
+            if !key_matches || keypair.pubkey() != *leader {
+                self.rejected_block_commitment_slot = Some(bank.slot());
+                return Err(Error::InvalidBlockCommitmentKey(bank.slot()));
+            }
+            Some(BlockBodyHasher::default())
+        } else {
+            None
+        };
 
         let chained_merkle_root = if self.slot == bank.parent_slot() {
             self.chained_merkle_root
@@ -171,6 +219,7 @@ impl StandardBroadcastRun {
         };
         self.chained_merkle_root = chained_merkle_root;
         self.double_merkle_leaves.clear();
+        self.block_body_hasher = block_body_hasher;
         self.next_shred_index = 0u32;
         self.next_code_index = 0u32;
         self.completed = false;
@@ -224,18 +273,35 @@ impl StandardBroadcastRun {
         is_slot_end: bool,
         process_stats: &mut ProcessShredsStats,
     ) -> std::result::Result<Vec<Shred>, BroadcastError> {
-        let shreds: Vec<_> =
-            Shredder::new(self.slot, self.parent, reference_tick, self.shred_version)
-                .unwrap()
-                .make_merkle_shreds_from_component(
-                    keypair,
-                    component,
-                    is_slot_end,
-                    self.chained_merkle_root,
-                    self.next_shred_index,
-                    self.next_code_index,
-                    process_stats,
-                );
+        let serialize_start = Instant::now();
+        let mut component_bytes = wincode::serialize(component).unwrap();
+        process_stats.serialize_elapsed += serialize_start.elapsed().as_micros() as u64;
+
+        if let Some(hasher) = &mut self.block_body_hasher {
+            hasher.update_component(&component_bytes);
+            if is_slot_end {
+                let commitment_keypair = self
+                    .block_commitment_keypair
+                    .as_ref()
+                    .expect("active slot has a registered signing key");
+                let signature =
+                    commitment_keypair.sign(self.slot, &keypair.pubkey(), &hasher.digest());
+                append_commitment(&mut component_bytes, &signature);
+            }
+        }
+
+        let shreds = Shredder::new(self.slot, self.parent, reference_tick, self.shred_version)
+            .unwrap()
+            .make_shreds_from_data_slice(
+                keypair,
+                &component_bytes,
+                is_slot_end,
+                self.chained_merkle_root,
+                self.next_shred_index,
+                self.next_code_index,
+                process_stats,
+            )
+            .unwrap();
         shreds.iter().for_each(|shred| {
             process_stats.record_shred(shred);
             let next_index = match shred.shred_type() {
@@ -347,7 +413,9 @@ impl StandardBroadcastRun {
             BroadcastItem::Component(component) => Some(component),
         };
 
-        if self.is_broadcast_blacklisted(bank.slot()) {
+        if self.is_broadcast_blacklisted(bank.slot())
+            || self.rejected_block_commitment_slot == Some(bank.slot())
+        {
             return Ok(());
         }
 
@@ -392,7 +460,7 @@ impl StandardBroadcastRun {
             }
 
             // Reinitialize state for this slot.
-            self.reinitialize_state(blockstore, &bank, process_stats)?;
+            self.reinitialize_state(keypair, blockstore, &bank, process_stats)?;
             true
         } else {
             false
@@ -404,6 +472,11 @@ impl StandardBroadcastRun {
             // which causes the SlotStart message to arrive again, but there is
             // no reason to publish another block header.
             return Ok(());
+        }
+
+        if self.block_body_hasher.is_some() && keypair.pubkey() != *bank.leader_id() {
+            self.rejected_block_commitment_slot = Some(bank.slot());
+            return Err(Error::InvalidBlockCommitmentKey(bank.slot()));
         }
 
         // 2) Convert entries to shreds and coding shreds
@@ -1229,6 +1302,78 @@ mod test {
             )
             .unwrap();
         assert!(standard_broadcast_run.completed)
+    }
+
+    #[test]
+    fn test_terminal_commitment_keeps_ed25519_signature_on_every_shred() {
+        use solana_entry::block_commitment::{split_commitment, verify_commitment};
+
+        // This fixture comes from deterministic SLH key generation with seeds [1; 16],
+        // [2; 16], and [3; 16]. The final 16 bytes are the resulting public root.
+        let mut slh_key_bytes = [0; 64];
+        slh_key_bytes[..16].fill(1);
+        slh_key_bytes[16..32].fill(2);
+        slh_key_bytes[32..48].fill(3);
+        slh_key_bytes[48..].copy_from_slice(&[
+            214, 39, 200, 186, 210, 98, 105, 150, 93, 58, 212, 12, 164, 69, 122, 38,
+        ]);
+        let slh_key = Arc::new(BlockCommitmentKeypair::from_bytes(&slh_key_bytes).unwrap());
+        let keypair = Keypair::new();
+        let leader = keypair.pubkey();
+        let bank = Bank::new_for_tests(&create_genesis_config(10_000).genesis_config);
+        let (votor_event_sender, _votor_event_receiver) = bounded(1024);
+        let mut run =
+            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
+        run.slot = 1;
+        run.parent = 0;
+        run.block_body_hasher = Some(BlockBodyHasher::default());
+        run.set_block_commitment_keypair(Some(slh_key.clone()));
+
+        let header = BlockComponent::new_block_header(0, BlockId::default());
+        let terminal_tick = BlockComponent::EntryBatch(create_ticks(1, 1, Hash::new_unique()));
+        let mut stats = ProcessShredsStats::default();
+        let header_shreds = run
+            .component_to_shreds(&keypair, &header, 0, false, &mut stats)
+            .unwrap();
+        let terminal_shreds = run
+            .component_to_shreds(&keypair, &terminal_tick, 1, true, &mut stats)
+            .unwrap();
+
+        for batch in [&header_shreds, &terminal_shreds] {
+            assert_eq!(batch.len(), 2 * DATA_SHREDS_PER_FEC_BLOCK);
+            assert!(batch.iter().all(|shred| {
+                shred.fec_set_index() == batch[0].fec_set_index()
+                    && shred.signature() == batch[0].signature()
+                    && shred.verify(&leader)
+            }));
+        }
+        assert!(header_shreds.iter().all(|shred| !shred.last_in_slot()));
+        assert_eq!(
+            terminal_shreds
+                .iter()
+                .filter(|shred| shred.last_in_slot())
+                .count(),
+            1
+        );
+        let terminal_bytes = Shredder::deshred(
+            terminal_shreds
+                .iter()
+                .filter(|shred| shred.is_data())
+                .map(Shred::payload),
+        )
+        .unwrap();
+        let (tick_bytes, signature) = split_commitment(&terminal_bytes).unwrap();
+        assert_eq!(tick_bytes, wincode::serialize(&terminal_tick).unwrap());
+        let mut body = BlockBodyHasher::default();
+        body.update_component(&wincode::serialize(&header).unwrap());
+        body.update_component(tick_bytes);
+        assert!(verify_commitment(
+            &slh_key.verifying_key(),
+            1,
+            &leader,
+            &body.digest(),
+            signature,
+        ));
     }
 
     #[test]

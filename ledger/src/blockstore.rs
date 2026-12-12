@@ -51,6 +51,11 @@ use {
     solana_address_lookup_table_interface::state::AddressLookupTable,
     solana_clock::{Slot, UnixTimestamp},
     solana_entry::{
+        block_commitment::{
+            BlockBodyHasher, COMMITMENT_REGISTRY_OWNER, commitment_config_address,
+            commitment_enabled, commitment_key_address, parse_registered_key, split_commitment,
+            verify_commitment,
+        },
         block_component::{
             BlockComponent, ParsedBlockComponent, VersionedBlockFooter, VersionedBlockHeader,
             VersionedBlockMarker, VersionedUpdateParent, finalization_certificates_from_footer,
@@ -5053,6 +5058,128 @@ impl Blockstore {
             self.get_slot_component_views_in_block(slot, &completed_ranges, Some(&slot_meta))?;
         debug_assert_eq!(completed_ranges.len(), components.len());
         Ok((components, completed_ranges, slot_meta.is_full()))
+    }
+
+    pub(crate) fn get_slot_component_views_for_replay(
+        &self,
+        bank: &Bank,
+        start_index: u64,
+        allow_dead_slots: bool,
+    ) -> Result<(Vec<ParsedBlockComponent>, Vec<Range<u32>>, bool)> {
+        let slot = bank.slot();
+        let config = (slot != 0)
+            .then(|| bank.get_account(&commitment_config_address()))
+            .flatten()
+            .filter(|account| *account.owner() == COMMITMENT_REGISTRY_OWNER);
+        let Some(config) = config else {
+            return self.get_slot_component_views_with_shred_info(
+                slot,
+                start_index,
+                allow_dead_slots,
+            );
+        };
+        if !commitment_enabled(config.owner(), config.data()) {
+            return Err(BlockstoreError::InvalidBlockCommitment(
+                slot,
+                "malformed registry configuration",
+            ));
+        }
+
+        let Some((completed_ranges, slot_meta, _)) =
+            self.get_slot_data_with_shred_info_common(slot, start_index, allow_dead_slots)?
+        else {
+            return Ok((vec![], vec![], false));
+        };
+
+        let leader = bank.leader_id();
+        let public_key = bank
+            .get_account(&commitment_key_address(leader))
+            .and_then(|account| parse_registered_key(account.owner(), account.data()))
+            .ok_or(BlockstoreError::InvalidBlockCommitment(
+                slot,
+                "leader key is missing or malformed",
+            ))?;
+
+        let slot_full = slot_meta.is_full();
+        // A full block commits to every component, even if replay began at an UpdateParent
+        // marker or already executed an earlier batch.
+        let all_ranges;
+        let ranges_to_read = if slot_full && start_index != 0 {
+            all_ranges = Self::get_completed_data_ranges(
+                0,
+                &slot_meta.completed_data_indexes,
+                slot_meta.consumed as u32,
+            );
+            &all_ranges
+        } else {
+            &completed_ranges
+        };
+        let mut ranges = ranges_to_read.iter();
+        let mut body_hasher = BlockBodyHasher::default();
+        let decode_component = |payload| {
+            let range = ranges.next().expect("one payload per completed range");
+            let is_terminal = slot_full && ranges.as_slice().is_empty();
+            let payload = Bytes::from(payload);
+            if BlockComponent::infer_is_empty_entry_batch(&payload) {
+                return Err(BlockstoreError::BlockAborted(slot));
+            }
+            let (body, signature) = if is_terminal {
+                let (body, signature) = split_commitment(&payload).ok_or(
+                    BlockstoreError::InvalidBlockCommitment(slot, "missing or malformed trailer"),
+                )?;
+                (payload.slice(..body.len()), Some(signature))
+            } else {
+                (payload.clone(), None)
+            };
+            if slot_full {
+                body_hasher.update_component(&body);
+            }
+            let component = block_component_parser::parse_exact(body).map_err(|error| {
+                BlockstoreError::InvalidShredData(format!(
+                    "could not reconstruct committed block component in slot {slot}: {error}"
+                ))
+            })?;
+            if let ParsedBlockComponent::BlockMarker(VersionedBlockMarker::V1(marker)) = &component
+                && (marker.as_genesis_certificate().is_some()
+                    || marker
+                        .as_block_footer()
+                        .is_some_and(|VersionedBlockFooter::V1(footer)| {
+                            footer.block_final_cert.is_some()
+                                || footer.skip_reward_cert.is_some()
+                                || footer.notar_reward_cert.is_some()
+                        }))
+            {
+                return Err(BlockstoreError::InvalidBlockCommitment(
+                    slot,
+                    "legacy BLS certificates are disabled",
+                ));
+            }
+            if let Some(signature) = signature {
+                let is_alpentick = matches!(&component, ParsedBlockComponent::EntryBatch(entries)
+                    if matches!(entries.as_slice(), [tick] if tick.is_tick() && tick.num_hashes == 1));
+                if !is_alpentick {
+                    return Err(BlockstoreError::InvalidBlockCommitment(
+                        slot,
+                        "trailer must follow the Alpentick",
+                    ));
+                }
+                if !verify_commitment(&public_key, slot, leader, &body_hasher.digest(), signature) {
+                    return Err(BlockstoreError::InvalidBlockCommitment(
+                        slot,
+                        "signature verification failed",
+                    ));
+                }
+            }
+
+            Ok((u64::from(range.start) >= start_index)
+                .then_some(component)
+                .into_iter()
+                .collect())
+        };
+        let components =
+            self.get_slot_data_in_block(slot, ranges_to_read, Some(&slot_meta), decode_component)?;
+        debug_assert_eq!(completed_ranges.len(), components.len());
+        Ok((components, completed_ranges, slot_full))
     }
 
     /// Gets accounts used in transactions in the slot range [starting_slot, ending_slot].

@@ -123,6 +123,13 @@ impl ParentReadyTracker {
         self.add_notar_fallback_or_stronger(block, events);
     }
 
+    /// Ax approvals can certify a block after its weak certificate advances the root.
+    pub(super) fn add_ax_strong_parent(&mut self, block: Block, events: &mut Vec<VotorEvent>) {
+        if block.slot >= self.root {
+            self.add_notar_fallback_or_stronger(block, events);
+        }
+    }
+
     fn add_notar_fallback_or_stronger(&mut self, block: Block, events: &mut Vec<VotorEvent>) {
         let status = self.slot_statuses.entry(block.slot).or_default();
         if status.notar_fallbacks.contains(&block) {
@@ -318,6 +325,26 @@ mod tests {
             assert_eq!(tracker.highest_parent_ready(), i + 1);
             assert!(tracker.parent_ready(i + 1, block));
         }
+    }
+
+    #[test]
+    fn ax_approvals_make_rooted_block_parent_ready() {
+        let cluster_info = get_cluster_info(Keypair::new());
+        let mut tracker = new_tracker(cluster_info, Block::default());
+        let next_leader = NUM_CONSECUTIVE_LEADER_SLOTS.get() as Slot;
+        let block = Block::new_unique(next_leader - 1);
+        let mut events = vec![];
+
+        tracker.set_root(block.slot);
+        tracker.add_new_notar_fallback_or_stronger(block, &mut events);
+        assert!(events.is_empty());
+
+        tracker.add_ax_strong_parent(block, &mut events);
+        assert!(tracker.parent_ready(next_leader, block));
+        let [VotorEvent::ParentReady { slot, parent_block }] = events.as_slice() else {
+            panic!("expected one ParentReady event, got {events:?}");
+        };
+        assert_eq!((*slot, *parent_block), (next_leader, block));
     }
 
     #[test]

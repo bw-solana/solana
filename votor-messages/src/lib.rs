@@ -2,6 +2,7 @@
 //! Alpenglow vote message types
 #![deny(missing_docs)]
 
+pub mod ax;
 pub mod certificate;
 pub mod consensus_message;
 pub mod finalized_slot;

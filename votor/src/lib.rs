@@ -4,6 +4,8 @@
 extern crate log;
 
 pub mod aggregate_accumulator;
+mod ax_pool;
+pub mod ax_votor;
 pub mod commitment;
 pub mod common;
 pub mod consensus_metrics;

@@ -1,4 +1,6 @@
 use {
+    agave_votor_messages::ax::{AxEpoch, AxSigner},
+    base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD},
     clap::{App, Arg, ArgMatches, SubCommand},
     ml_dsa::{Keypair as _, MlDsa44, SigningKey},
     slh_dsa::{
@@ -6,10 +8,15 @@ use {
         signature::{RandomizedSigner, rand_core::UnwrapErr},
     },
     solana_commitment_config::CommitmentConfig,
+    solana_entry::block_commitment::{
+        BLOCK_COMMITMENT_CONFIG, BlockCommitmentKeypair, COMMITMENT_REGISTRY_OWNER,
+        ax_epoch_key_address, commitment_config_address, commitment_key_address,
+    },
     solana_keypair::read_keypair_file,
     solana_message::{Message, VersionedMessage, v1, v2},
     solana_perf::typed_signer::{find_ml_dsa_44_address, find_slh_dsa_sha2_128s_address},
     solana_pubkey::Pubkey,
+    solana_rent::Rent,
     solana_rpc_client::rpc_client::RpcClient,
     solana_sha256_hasher::hashv,
     solana_signature::Signature,
@@ -17,9 +24,10 @@ use {
     solana_system_interface::instruction::transfer,
     solana_transaction::{Transaction, versioned::VersionedTransaction},
     std::{
+        collections::BTreeMap,
         error::Error,
-        fs::{self, OpenOptions},
-        io::Write,
+        fs::{self, DirBuilder, OpenOptions},
+        io::{self, Write},
         path::Path,
         thread::sleep,
         time::{Duration, Instant},
@@ -49,8 +57,89 @@ fn write_keyfile(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path)?.write_all(bytes)?;
+    let mut file = options.open(path)?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error.into());
+    }
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct PrimordialAccount {
+    owner: String,
+    balance: u64,
+    executable: bool,
+    data: String,
+}
+
+fn quantumglow_genesis(args: &ArgMatches<'_>) -> Result<(), Box<dyn Error>> {
+    let leader = read_keypair_file(args.value_of("LEADER_KEYPAIR").unwrap())?.pubkey();
+    let vote = read_keypair_file(args.value_of("VOTE_KEYPAIR").unwrap())?.pubkey();
+    let block_key = BlockCommitmentKeypair::read(Path::new(args.value_of("KEYFILE").unwrap()))?;
+    let key_directory = Path::new(args.value_of("KEY_DIRECTORY").unwrap());
+    let accounts_path = Path::new(args.value_of("ACCOUNTS_YAML").unwrap());
+    let epoch = args.value_of("epoch").unwrap().parse::<u64>()?;
+    let first_slot = args.value_of("first-slot").unwrap().parse()?;
+    let slots = args.value_of("slots").unwrap().parse()?;
+    let ax_epoch = AxEpoch::new(first_slot, slots)?;
+    if accounts_path.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", accounts_path.display()),
+        )
+        .into());
+    }
+
+    let mut seed = [0; 32];
+    getrandom::fill(&mut seed).map_err(|error| io::Error::other(error.to_string()))?;
+    let mut directory = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory.create(key_directory)?;
+
+    let key_prefix = format!("{vote}.{epoch}");
+    let result = (|| {
+        let journal = key_directory.join(format!("{key_prefix}.ax-journal"));
+        let signer = AxSigner::initialize(ax_epoch, seed, journal)?;
+        let keys = signer.public_keys();
+        write_keyfile(&key_directory.join(format!("{key_prefix}.ax-seed")), &seed)?;
+        write_keyfile(
+            &key_directory.join(format!("{key_prefix}.ax-public")),
+            &keys.to_bytes(),
+        )?;
+
+        let rent = Rent::default();
+        let accounts: BTreeMap<_, _> = [
+            (commitment_config_address(), BLOCK_COMMITMENT_CONFIG),
+            (commitment_key_address(&leader), &block_key.verifying_key()),
+            (ax_epoch_key_address(&vote, epoch), &keys.root()),
+        ]
+        .into_iter()
+        .map(|(address, data)| {
+            (
+                address.to_string(),
+                PrimordialAccount {
+                    owner: COMMITMENT_REGISTRY_OWNER.to_string(),
+                    balance: rent.minimum_balance(data.len()),
+                    executable: false,
+                    data: BASE64_STANDARD.encode(data),
+                },
+            )
+        })
+        .collect();
+        let yaml = serde_yaml::to_string(&accounts)?;
+        write_keyfile(accounts_path, yaml.as_bytes())?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(key_directory);
+    }
+    result
 }
 
 fn rpc_client(args: &ArgMatches<'_>) -> RpcClient {
@@ -77,7 +166,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let key_arg = Arg::from_usage("<KEYFILE> 'Signer key file'");
     let scheme_arg = Arg::from_usage("--scheme <SCHEME> 'Transaction signature scheme'")
         .default_value("ml-dsa-44");
-    let pq_scheme_arg = scheme_arg.clone().possible_values(&["ml-dsa-44", "slh-dsa"]);
+    let pq_scheme_arg = scheme_arg
+        .clone()
+        .possible_values(&["ml-dsa-44", "slh-dsa"]);
     let url_arg = Arg::from_usage("--url <URL> 'Private cluster RPC URL'")
         .default_value("http://127.0.0.1:8899");
     let args = App::new("agave-typed-signer")
@@ -92,6 +183,32 @@ fn main() -> Result<(), Box<dyn Error>> {
             SubCommand::with_name("address")
                 .arg(key_arg.clone())
                 .arg(pq_scheme_arg),
+        )
+        .subcommand(
+            SubCommand::with_name("quantumglow-genesis")
+                .about("Generate Quantumglow genesis accounts and local Ax keys")
+                .arg(Arg::from_usage(
+                    "<LEADER_KEYPAIR> 'Validator identity keypair'",
+                ))
+                .arg(Arg::from_usage(
+                    "<VOTE_KEYPAIR> 'Validator vote account keypair'",
+                ))
+                .arg(key_arg.clone().help("Block SLH-DSA-SHA2-128s keypair"))
+                .arg(Arg::from_usage(
+                    "<KEY_DIRECTORY> 'New directory for local Ax files'",
+                ))
+                .arg(Arg::from_usage(
+                    "<ACCOUNTS_YAML> 'New primordial accounts YAML file'",
+                ))
+                .arg(
+                    Arg::from_usage("--first-slot <SLOT> 'First slot of the Ax epoch'")
+                        .required(true),
+                )
+                .arg(
+                    Arg::from_usage("--slots <COUNT> 'Number of slots in the Ax epoch'")
+                        .required(true),
+                )
+                .arg(Arg::from_usage("--epoch <EPOCH> 'Genesis epoch number'").default_value("0")),
         )
         .subcommand(
             SubCommand::with_name("confirm")
@@ -118,6 +235,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if command == "confirm" {
         let id = args.value_of("ID").unwrap().parse::<Signature>()?;
         return wait_for_confirmation(&rpc_client(args), id);
+    }
+    if command == "quantumglow-genesis" {
+        return quantumglow_genesis(args);
     }
     let path = Path::new(args.value_of("KEYFILE").unwrap());
     let scheme = args.value_of("scheme").unwrap();
@@ -201,12 +321,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             )
             .into()
         } else {
-            let message = v1::Message::try_compile_with_config(
-                &address,
-                &[instruction],
-                blockhash,
-                config,
-            )?;
+            let message =
+                v1::Message::try_compile_with_config(&address, &[instruction], blockhash, config)?;
             let signed_message =
                 VersionedMessage::V2(v2::Message::new(message.clone())).serialize();
             let signature = payer.sign_message(&signed_message);

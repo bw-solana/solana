@@ -75,6 +75,122 @@ fn make_and_insert_slot(blockstore: &Blockstore, slot: Slot, parent_slot: Slot) 
     assert!(meta.next_slots.is_empty());
 }
 
+#[test]
+fn test_quantumglow_replay_authenticates_entire_block() {
+    use {
+        solana_account::Account,
+        solana_entry::block_commitment::{
+            BLOCK_COMMITMENT_CONFIG, BlockCommitmentKeypair, append_commitment,
+        },
+        solana_leader_schedule::SlotLeader,
+    };
+
+    // Generated with SLH-DSA-SHA2-128s seeds [1; 16], [2; 16], and [3; 16].
+    let mut key_bytes = [1; 64];
+    key_bytes[16..32].fill(2);
+    key_bytes[32..48].fill(3);
+    key_bytes[48..].copy_from_slice(&[
+        214, 39, 200, 186, 210, 98, 105, 150, 93, 58, 212, 12, 164, 69, 122, 38,
+    ]);
+    let block_key = BlockCommitmentKeypair::from_bytes(&key_bytes).unwrap();
+    let shred_key = Keypair::new();
+    let leader = SlotLeader {
+        id: shred_key.pubkey(),
+        vote_address: Pubkey::new_unique(),
+    };
+    let GenesisConfigInfo {
+        mut genesis_config, ..
+    } = create_genesis_config(10_000);
+    for (address, data) in [
+        (
+            commitment_config_address(),
+            BLOCK_COMMITMENT_CONFIG.to_vec(),
+        ),
+        (
+            commitment_key_address(&leader.id),
+            block_key.verifying_key().to_vec(),
+        ),
+    ] {
+        genesis_config.accounts.insert(
+            address,
+            Account {
+                lamports: genesis_config.rent.minimum_balance(data.len()).max(1),
+                owner: COMMITMENT_REGISTRY_OWNER,
+                data,
+                ..Account::default()
+            },
+        );
+    }
+    let slot = 1;
+    let bank = Bank::new_from_parent(Arc::new(Bank::new_for_tests(&genesis_config)), leader, slot);
+    let config = bank.get_account(&commitment_config_address()).unwrap();
+    assert!(commitment_enabled(config.owner(), config.data()));
+    let header =
+        wincode::serialize(&BlockComponent::new_block_header(0, BlockId::default())).unwrap();
+    let tick = wincode::serialize(&BlockComponent::EntryBatch(create_ticks(
+        1,
+        1,
+        Hash::default(),
+    )))
+    .unwrap();
+    let mut hasher = BlockBodyHasher::default();
+    hasher.update_component(&header);
+    hasher.update_component(&tick);
+    let signature = block_key.sign(slot, &leader.id, &hasher.digest());
+    let mut terminal = tick.clone();
+    append_commitment(&mut terminal, &signature);
+    let mut altered_header = header.clone();
+    *altered_header.last_mut().unwrap() ^= 1;
+    let mut misplaced = header.clone();
+    append_commitment(&mut misplaced, &signature);
+
+    let terminal_index = DATA_SHREDS_PER_FEC_BLOCK as u32;
+    let shredder = Shredder::new(slot, 0, 0, 0).unwrap();
+    for (prefix, end) in [
+        (&header, &terminal),
+        (&altered_header, &terminal),
+        (&header, &tick),
+        (&misplaced, &terminal),
+    ] {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let mut parent_root = Hash::default();
+        for (index, payload) in [(0, prefix), (terminal_index, end)] {
+            let shreds = shredder
+                .make_shreds_from_data_slice(
+                    &shred_key,
+                    payload,
+                    index == terminal_index,
+                    parent_root,
+                    index,
+                    index,
+                    &mut ProcessShredsStats::default(),
+                )
+                .unwrap();
+            let first = &shreds[0];
+            parent_root = first.merkle_root().unwrap();
+            assert!(shreds.iter().all(|shred| {
+                shred.verify(&leader.id) && shred.signature() == first.signature()
+            }));
+            blockstore.insert_shreds(shreds, true).unwrap();
+        }
+
+        // Replay starting above shred zero must still authenticate the earlier component.
+        let result =
+            blockstore.get_slot_component_views_for_replay(&bank, u64::from(terminal_index), false);
+        if prefix == &header && end == &terminal {
+            let (components, ranges, is_full) = result.unwrap();
+            assert_eq!(components.len(), 1);
+            assert_eq!(ranges, [terminal_index..2 * terminal_index]);
+            assert!(is_full);
+        } else if prefix == &misplaced {
+            assert_matches!(result, Err(BlockstoreError::InvalidShredData(_)));
+        } else {
+            assert_matches!(result, Err(BlockstoreError::InvalidBlockCommitment(1, _)));
+        }
+    }
+}
+
 fn create_update_parent_shreds_with_shred_parent(
     slot: Slot,
     shred_parent_slot: Slot,

@@ -12,6 +12,7 @@ use {
     },
     itertools::Itertools,
     solana_clock::Slot,
+    solana_entry::block_commitment::BlockCommitmentKeypair,
     solana_gossip::{
         cluster_info::{ClusterInfo, ClusterInfoError},
         contact_info::Protocol,
@@ -117,6 +118,12 @@ pub enum Error {
     DuplicateSlotBroadcast(Slot),
     #[error("Invalid Merkle root, slot: {slot}, index: {index}")]
     InvalidMerkleRoot { slot: Slot, index: u64 },
+    #[error("Malformed Quantumglow registry configuration for slot {0}")]
+    InvalidBlockCommitmentConfig(Slot),
+    #[error(
+        "Quantumglow signing key is missing or does not match the registered leader key for slot {0}"
+    )]
+    InvalidBlockCommitmentKey(Slot),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -243,11 +250,41 @@ impl BroadcastStage {
         xdp_sender: Option<XdpSender>,
         votor_event_sender: VotorEventSender,
     ) -> Self {
+        Self::new_with_block_commitment(
+            socks,
+            cluster_info,
+            receiver,
+            exit,
+            blockstore,
+            bank_forks,
+            leader_schedule_cache,
+            shred_version,
+            xdp_sender,
+            votor_event_sender,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_block_commitment(
+        socks: Vec<UdpSocket>,
+        cluster_info: Arc<ClusterInfo>,
+        receiver: Receiver<WorkingBankMessage>,
+        exit: Arc<AtomicBool>,
+        blockstore: Arc<Blockstore>,
+        bank_forks: Arc<RwLock<BankForks>>,
+        leader_schedule_cache: Arc<LeaderScheduleCache>,
+        shred_version: u16,
+        xdp_sender: Option<XdpSender>,
+        votor_event_sender: VotorEventSender,
+        block_commitment_keypair: Option<Arc<BlockCommitmentKeypair>>,
+    ) -> Self {
         let mut broadcast_stage_run =
             StandardBroadcastRun::new(shred_version, votor_event_sender, leader_schedule_cache);
         let (socket_sender, socket_receiver) = bounded(BROADCAST_CHANNEL_CAPACITY);
         let (blockstore_sender, blockstore_receiver) = bounded(BROADCAST_CHANNEL_CAPACITY);
-        let bs_run = broadcast_stage_run.clone();
+        let mut bs_run = broadcast_stage_run.clone();
+        bs_run.set_block_commitment_keypair(block_commitment_keypair);
 
         let thread_hdl = {
             let blockstore = blockstore.clone();

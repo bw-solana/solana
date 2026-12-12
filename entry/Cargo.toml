@@ -31,8 +31,10 @@ crossbeam-channel = { workspace = true }
 log = { workspace = true }
 num_cpus = { workspace = true }
 rayon = { workspace = true }
+sha2 = "0.11.0"
+slh-dsa = { workspace = true }
 smallvec = { workspace = true }
-solana-address = { workspace = true }
+solana-address = { workspace = true, features = ["curve25519"] }
 solana-bls-signatures = { workspace = true }
 solana-clock = { workspace = true }
 solana-cost-model = { workspace = true }

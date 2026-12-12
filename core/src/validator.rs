@@ -610,6 +610,9 @@ pub struct ValidatorTpuConfig {
     pub tpu_fwd_quic_server_config: SwQosQuicStreamerConfig,
     /// Number of threads to use for signature verification
     pub sigverify_threads: NonZeroUsize,
+    pub block_commitment_keypair:
+        Option<Arc<solana_entry::block_commitment::BlockCommitmentKeypair>>,
+    pub ax_key_directory: Option<PathBuf>,
 }
 
 impl ValidatorTpuConfig {
@@ -646,6 +649,8 @@ impl ValidatorTpuConfig {
             tpu_quic_server_config,
             tpu_fwd_quic_server_config,
             sigverify_threads,
+            block_commitment_keypair: None,
+            ax_key_directory: None,
         }
     }
 }
@@ -757,6 +762,8 @@ impl Validator {
             tpu_quic_server_config,
             tpu_fwd_quic_server_config,
             sigverify_threads: tpu_sigverify_threads,
+            block_commitment_keypair,
+            ax_key_directory,
         } = tpu_config;
 
         let start_time = Instant::now();
@@ -1175,6 +1182,7 @@ impl Validator {
             OptimisticallyConfirmedBank::locked_from_bank_forks_root(&bank_forks);
         // Updated by Votor and shared with RPC health and block creation.
         let highest_finalized = Arc::new(RwLock::new(None));
+        let highest_finalized_slot = Arc::new(AtomicU64::default());
 
         let max_slots = Arc::new(MaxSlots::default());
 
@@ -1248,7 +1256,7 @@ impl Validator {
                 exit: exit.clone(),
                 override_health_check: rpc_override_health_check.clone(),
                 optimistically_confirmed_bank: optimistically_confirmed_bank.clone(),
-                highest_finalized: highest_finalized.clone(),
+                highest_finalized_slot: highest_finalized_slot.clone(),
                 send_transaction_service_config: config.send_transaction_service_config.clone(),
                 max_slots: max_slots.clone(),
                 leader_schedule_cache: leader_schedule_cache.clone(),
@@ -1623,6 +1631,7 @@ impl Validator {
                 turbine_xdp_sender: turbine_xdp_sender.clone(),
                 repair_xdp_sender,
                 replay_arena,
+                ax_key_directory,
             },
             &max_slots,
             block_metadata_notifier,
@@ -1648,6 +1657,7 @@ impl Validator {
                 votor_client_socket,
                 votor_peer_overrides: config.votor_peer_overrides.clone(),
                 highest_finalized,
+                highest_finalized_slot,
             },
             reward_aggregates_sender,
         )
@@ -1714,6 +1724,7 @@ impl Validator {
             }),
             cancel,
             votor_event_sender.clone(),
+            block_commitment_keypair,
         );
 
         datapoint_info!(

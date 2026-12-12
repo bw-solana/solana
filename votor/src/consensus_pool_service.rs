@@ -10,6 +10,7 @@ mod stats;
 
 use {
     crate::{
+        ax_votor::{AxVotor, VerifiedAxMessage},
         common::{DELTA_STANDSTILL, blocking_send},
         consensus_pool::{
             ConsensusPool,
@@ -22,13 +23,16 @@ use {
     },
     agave_bls_sigverify::{
         generated_cert_types::GeneratedCertTypes,
+        pubkeys::{VerifiedVotorSlotsMessage, VoteAccountPubkeys},
         sig_verified_messages::{SigVerifiedBatch, VoteAggregate},
     },
     agave_votor_messages::{
+        ax::AxMessage,
         certificate::Certificate,
         consensus_message::{Block, VoteMessage},
         vote::Vote,
     },
+    agave_votor_transport::endpoint::Datagram,
     crossbeam_channel::{Receiver, RecvError, Sender, TrySendError, select_biased},
     smallvec::SmallVec,
     solana_clock::Slot,
@@ -40,13 +44,14 @@ use {
         leader_schedule_utils::last_of_consecutive_leader_slots,
         validated_block_finalization::ValidatedBlockFinalizationCert,
     },
+    solana_streamer::{evicting_sender::EvictingSender, streamer::ChannelSend},
     solana_validator_exit::Exit,
     stats::ConsensusPoolServiceStats,
     std::{
         collections::HashSet,
         sync::{
             Arc, RwLock,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
         thread::{self, Builder, JoinHandle},
         time::{Duration, Instant},
@@ -96,6 +101,11 @@ pub(crate) struct ConsensusPoolContext {
     pub(crate) consensus_message_receiver: Receiver<SigVerifiedBatch>,
     pub(crate) footer_certs_receiver: Receiver<SmallVec<[Certificate; 2]>>,
     pub(crate) own_votes_receiver: Receiver<VoteMessage>,
+    pub(crate) ax: Option<Arc<AxVotor>>,
+    pub(crate) ax_own_receiver: Receiver<VerifiedAxMessage>,
+    pub(crate) ax_peer_receiver: Receiver<Datagram>,
+    pub(crate) ax_repair_sender: Option<EvictingSender<VerifiedVotorSlotsMessage>>,
+    pub(crate) highest_parent_ready: Arc<RwLock<(Slot, Block)>>,
 
     pub(crate) bls_sender: Sender<BLSOp>,
     pub(crate) event_sender: VotorEventSender,
@@ -104,6 +114,7 @@ pub(crate) struct ConsensusPoolContext {
 
     /// Used to communicate the highest finalization cert the pool has observed to the block creation loop.
     pub(crate) highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
+    pub(crate) highest_finalized_slot: Arc<AtomicU64>,
 }
 
 impl ConsensusPoolContext {
@@ -199,7 +210,9 @@ impl ConsensusPoolService {
         stats: &mut ConsensusPoolServiceStats,
     ) {
         // If we have a new finalized slot, update the root and send new certificates
-        if new_finalized_slot.is_some() {
+        if let Some(slot) = new_finalized_slot {
+            ctx.highest_finalized_slot
+                .fetch_max(slot, Ordering::Relaxed);
             // Reset standstill timer
             *standstill_timer = Instant::now();
             stats.new_finalized_slot += 1;
@@ -318,7 +331,11 @@ impl ConsensusPoolService {
                 }
                 stats.standstill = true;
                 standstill_timer = Instant::now();
-                Self::refresh_certs(ctx, consensus_pool.get_certs_for_standstill(), stats)?;
+                if let Some(ax) = &ctx.ax {
+                    ax.refresh(ctx.sharable_banks.root().slot());
+                } else {
+                    Self::refresh_certs(ctx, consensus_pool.get_certs_for_standstill(), stats)?;
+                }
             }
 
             // Process pending safe-to-notar blocks for intrawindow slots
@@ -684,6 +701,48 @@ impl ConsensusPoolService {
         Ok(())
     }
 
+    fn apply_ax_message(
+        ctx: &ConsensusPoolContext,
+        consensus_pool: &mut ConsensusPool,
+        message: VerifiedAxMessage,
+        events: &mut Vec<VotorEvent>,
+        standstill_timer: &mut Instant,
+        stats: &mut ConsensusPoolServiceStats,
+    ) {
+        let Some(ax) = &ctx.ax else {
+            return;
+        };
+        let root_bank = ctx.sharable_banks.root();
+        consensus_pool.maybe_prune(root_bank.slot());
+        if let Some(sender) = &ctx.ax_repair_sender
+            && matches!(
+                message.message,
+                AxMessage::Notar(_) | AxMessage::NotarFallback(_)
+            )
+            && let Some(stakes) = root_bank.get_rank_map(message.message.slot())
+            && let Some(voter) = stakes.get_pubkey_stake_entry(message.rank.into())
+        {
+            let _ = sender.try_send((
+                message.message.slot(),
+                VoteAccountPubkeys::Owned(vec![voter.vote_account_pubkey]),
+            ));
+        }
+        let before = consensus_pool.highest_finalized_slot();
+        for approval in consensus_pool.add_ax_message(&root_bank, message, events) {
+            if let Err(error) = ax.publish(&root_bank, &ctx.cluster_info.id(), approval) {
+                warn!("Failed to publish Ax approval {approval:?}: {error}");
+            }
+        }
+        let after = consensus_pool.highest_finalized_slot();
+        let advanced = if after > before {
+            after.map(|slot| slot.slot())
+        } else {
+            None
+        };
+        Self::handle_new_finalized(ctx, consensus_pool, advanced, standstill_timer, stats);
+        ax.prune(root_bank.slot());
+    }
+
     fn receive_msgs(
         ctx: &mut ConsensusPoolContext,
         consensus_pool: &mut ConsensusPool,
@@ -692,14 +751,44 @@ impl ConsensusPoolService {
         stats: &mut ConsensusPoolServiceStats,
         wait_timeout: Duration,
     ) -> Result<(), &'static str> {
+        if let Some(ax) = &ctx.ax {
+            ax.flush_pending();
+        }
         select_biased! {
+            recv(ctx.ax_own_receiver) -> msg => {
+                let msg = msg.map_err(|_| "ax_own_receiver")?;
+                Self::apply_ax_message(ctx, consensus_pool, msg, events, standstill_timer, stats);
+                Ok(())
+            }
+            recv(ctx.ax_peer_receiver) -> msg => {
+                let msg = msg.map_err(|_| "ax_peer_receiver")?;
+                if let Some(ax) = &ctx.ax
+                    && let Some(msg) = ax.verify(
+                        &ctx.sharable_banks.root(),
+                        ctx.highest_parent_ready.read().unwrap().0,
+                        &msg.message,
+                    )
+                {
+                    Self::apply_ax_message(ctx, consensus_pool, msg, events, standstill_timer, stats);
+                }
+                Ok(())
+            }
             recv(ctx.own_votes_receiver) -> msg => {
+                if ctx.ax.is_some() {
+                    return Ok(());
+                }
                 Self::receive_own_votes(ctx, consensus_pool, events, standstill_timer, stats, msg)
             }
             recv(ctx.consensus_message_receiver) -> msg => {
+                if ctx.ax.is_some() {
+                    return Ok(());
+                }
                 Self::receive_consensus_msgs(ctx, consensus_pool, events, standstill_timer, stats, msg)
             }
             recv(ctx.footer_certs_receiver) -> msg => {
+                if ctx.ax.is_some() {
+                    return Ok(());
+                }
                 Self::receive_footer_certs(ctx, consensus_pool, events, standstill_timer, stats,  msg)
             }
             default(wait_timeout) => Ok(()),
@@ -796,6 +885,12 @@ mod tests {
 
             let root_bank = sharable_banks.root();
             let ctx = ConsensusPoolContext {
+                ax: None,
+                ax_own_receiver: crossbeam_channel::never(),
+                ax_peer_receiver: crossbeam_channel::never(),
+                ax_repair_sender: None,
+                highest_parent_ready: Arc::default(),
+
                 exit: Arc::new(AtomicBool::new(false)),
                 validator_exit: Arc::default(),
                 generated_cert_types,
@@ -811,6 +906,7 @@ mod tests {
                 event_sender,
                 repair_event_sender,
                 highest_finalized: Arc::new(RwLock::new(None)),
+                highest_finalized_slot: Arc::default(),
                 staked_status: StakedStatus::new(&root_bank, &cluster_info),
             };
             let consensus_pool = ctx.new_consensus_pool();

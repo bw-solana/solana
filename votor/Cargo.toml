@@ -47,8 +47,10 @@ itertools = { workspace = true }
 log = { workspace = true }
 parking_lot = { workspace = true }
 smallvec = { workspace = true }
+solana-account = { workspace = true }
 solana-bls-signatures = { workspace = true, features = ["solana-signer-derive"] }
 solana-clock = { workspace = true }
+solana-entry = { workspace = true }
 solana-epoch-schedule = { workspace = true }
 solana-frozen-abi = { workspace = true, optional = true, features = ["stable-abi"] }
 solana-frozen-abi-macro = { workspace = true, optional = true, features = ["stable-abi"] }
