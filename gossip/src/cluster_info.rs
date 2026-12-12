@@ -15,6 +15,7 @@
 
 use {
     crate::{
+        ax_gossip::AxGossip,
         cluster_info_metrics::{Counter, GossipStats, ScopedTimer, TimedGuard},
         contact_info::{self, ContactInfo, ContactInfoQuery, Error as ContactInfoError},
         crds::{Crds, GossipRoute, LOCK_CHUNK_SIZE, NodesCursor, VersionedCrdsValue},
@@ -186,6 +187,7 @@ pub enum ClusterInfoError {
 pub struct ClusterInfo {
     /// The network
     pub gossip: CrdsGossip,
+    pub(crate) ax_gossip: OnceLock<AxGossip>,
     /// set the keypair that will be used to sign crds values generated. It is unset only in tests.
     keypair: ArcSwap<Keypair>,
     /// Network entrypoints
@@ -214,6 +216,7 @@ impl ClusterInfo {
         assert_eq!(contact_info.pubkey(), &keypair.pubkey());
         let me = Self {
             gossip: CrdsGossip::default(),
+            ax_gossip: OnceLock::new(),
             keypair: ArcSwap::from(keypair),
             entrypoints: RwLock::default(),
             known_validators: OnceLock::new(),
@@ -1114,6 +1117,9 @@ impl ClusterInfo {
         )
         .filter_map(|(addr, data)| make_gossip_packet(addr, &data, &self.stats))
         .for_each(|pkt| packet_batch.push(pkt));
+        if let Some(ax) = self.ax_gossip.get() {
+            ax.transmit(self, &mut packet_batch);
+        }
         if !packet_batch.is_empty()
             && let Err(TrySendError::Full(packet_batch)) = sender.try_send(packet_batch.into())
         {
@@ -1885,9 +1891,15 @@ impl ClusterInfo {
             .add_relaxed(num_packets as u64);
         fn verify_packet(
             packet: &BytesPacket,
-            stats: &GossipStats,
-            sigverify_cache: &SigVerifyCache,
+            cluster: &ClusterInfo,
         ) -> Option<(SocketAddr, Protocol)> {
+            if let Some(ax) = cluster.ax_gossip.get()
+                && ax.receive(cluster, packet)
+            {
+                return None;
+            }
+            let stats = &cluster.stats;
+            let sigverify_cache = &cluster.sigverify_cache;
             let result: wincode::ReadResult<Protocol> = packet
                 .data(..)
                 .ok_or(wincode::ReadError::Custom("packet discarded"))
@@ -1913,7 +1925,7 @@ impl ClusterInfo {
                 packet_buf
                     .iter()
                     .flatten()
-                    .filter_map(|packet| verify_packet(packet, &self.stats, &self.sigverify_cache))
+                    .filter_map(|packet| verify_packet(packet, self))
                     .collect()
             } else {
                 thread_pool.install(|| {
@@ -1924,9 +1936,7 @@ impl ClusterInfo {
                                 .par_iter()
                                 .with_min_len(MIN_SIGVERIFY_PACKETS_PER_TASK)
                         })
-                        .filter_map(|packet| {
-                            verify_packet(packet, &self.stats, &self.sigverify_cache)
-                        })
+                        .filter_map(|packet| verify_packet(packet, self))
                         .collect()
                 })
             }

@@ -950,6 +950,9 @@ pub struct ConfirmationProgress {
     pub num_entries: usize,
     pub num_txs: usize,
     async_verification: Option<AsyncVerificationProgress>,
+    /// Capture the result of this replay attempt independently of concurrent
+    /// repair arrivals or eviction from the bounded request queue.
+    awaiting_ax_commitment: bool,
     /// Hash of the bank's final tick, which was replayed but is yet to be registered by
     /// [`finish_slot_replay`].
     final_tick_hash: Option<Hash>,
@@ -1431,7 +1434,8 @@ pub fn confirm_slot(
 ) -> result::Result<(), BlockstoreProcessorError> {
     let slot = bank.slot();
 
-    let (slot_components, completed_ranges, slot_full) = {
+    progress.awaiting_ax_commitment = false;
+    let Some((slot_components, completed_ranges, slot_full)) = {
         let mut load_elapsed = Measure::start("load_elapsed");
         let load_result = blockstore
             .get_slot_component_views_for_replay(bank, progress.num_shreds, allow_dead_slots)
@@ -1443,7 +1447,11 @@ pub fn confirm_slot(
             timing.fetch_elapsed += load_elapsed.as_us();
         }
         load_result
-    }?;
+    }?
+    else {
+        progress.awaiting_ax_commitment = true;
+        return Ok(());
+    };
 
     // Process block components for Alpenglow slots. Note that we don't need to run migration checks
     // for BlockMarkers here, despite BlockMarkers only being active post-Alpenglow. Here's why:
@@ -2181,7 +2189,7 @@ fn load_frozen_forks(
 
                 bank_forks.write().unwrap().clear_bank(bank.slot(), false);
 
-                if opts.abort_on_invalid_block {
+                if opts.abort_on_invalid_block && !progress.awaiting_ax_commitment {
                     return Err(error);
                 }
 
@@ -2492,7 +2500,15 @@ pub fn process_single_slot(
         migration_status,
     )
     .map_err(|err| {
-        if err.is_alpenglow_migration_transition() {
+        if matches!(
+            err,
+            BlockstoreProcessorError::InvalidBlock(BlockError::Incomplete)
+        ) && progress.awaiting_ax_commitment
+        {
+            // Full shreds may have landed just before shutdown, ahead of the
+            // detached vote. Live replay can resume when Votor repairs it.
+            info!("slot {slot} replay deferred until the Ax commitment arrives");
+        } else if err.is_alpenglow_migration_transition() {
             info!("slot {slot} replay interrupted to enable Alpenglow");
         } else {
             warn!("slot {slot} failed to verify: {err}");

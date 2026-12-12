@@ -2,7 +2,11 @@
 //!
 //! This profile instantiates §5.2 of the Alpenglow v1.2 whitepaper with
 //! SHA-256, 24-byte WOTS-TS chain values, radix 32, and target sum 781.
+//! The epoch root also commits to a separate radix-64 one-time rotation key.
 //! A public epoch table is usable after authenticating its Merkle root.
+
+mod rotation;
+pub use rotation::{AX_ROTATION_PROOF_BYTES, verify_rotation};
 
 use {
     crate::{consensus_message::Block, vote::Vote},
@@ -20,8 +24,10 @@ use {
 
 const VALUE_BYTES: usize = 24;
 const WOTS_CHAINS: usize = 39;
-const CHAIN_END: u8 = 31;
-const TARGET_SUM: u16 = 781;
+const VOTE_WOTS: Wots<WOTS_CHAINS> = Wots {
+    digit_bits: 5,
+    target_sum: 781,
+};
 const RANDOMIZER_BYTES: usize = 16;
 const WOTS_KEYS_PER_SLOT: usize = 9;
 const KEYS_PER_SLOT: usize = 13;
@@ -108,6 +114,14 @@ impl AxEpoch {
 
     fn key_count(self) -> usize {
         (self.slots as usize).saturating_mul(KEYS_PER_SLOT)
+    }
+
+    /// Exact size of a public table including its public seed and epoch rotation key.
+    pub fn public_table_len(self) -> usize {
+        self.key_count()
+            .saturating_mul(VALUE_BYTES)
+            .saturating_add(PUBLIC_SEED_BYTES)
+            .saturating_add(size_of::<AxRoot>())
     }
 
     fn key_range(self, message: AxMessage) -> Result<(u32, u8), AxError> {
@@ -245,7 +259,8 @@ impl AxSignature {
 #[derive(Clone)]
 pub struct AxEpochPublicKeys {
     epoch: AxEpoch,
-    root: AxRoot,
+    table_root: AxRoot,
+    rotation_key: AxRoot,
     public_seed: PublicSeed,
     keys: Vec<OneTimeValue>,
 }
@@ -259,48 +274,49 @@ impl AxEpochPublicKeys {
             let is_wots = index % KEYS_PER_SLOT < WOTS_KEYS_PER_SLOT;
             let index = index as u32;
             *key = if is_wots {
-                let tips = std::array::from_fn(|chain| {
-                    let chain = chain as u8;
-                    let value = secret_value(secret_seed, &public_seed, index, chain);
-                    chain_value(&public_seed, index, chain, 0, CHAIN_END, value)
-                });
-                compress_chains(&public_seed, index, &tips)
+                VOTE_WOTS.public_key(secret_seed, &public_seed, index)[..VALUE_BYTES]
+                    .try_into()
+                    .unwrap()
             } else {
                 let secret = secret_value(secret_seed, &public_seed, index, 0);
                 reveal_commitment(&public_seed, index, &secret)
             };
         });
-        Self::new(epoch, public_seed, keys)
-    }
-
-    /// Authenticates a distributed public table against a trusted validator epoch root.
-    pub fn from_bytes(epoch: AxEpoch, pinned_root: AxRoot, bytes: &[u8]) -> Result<Self, AxError> {
-        let key_bytes = epoch.key_count().saturating_mul(VALUE_BYTES);
-        if bytes.len() != PUBLIC_SEED_BYTES.saturating_add(key_bytes) {
-            return Err(AxError::InvalidPublicKeys);
-        }
-        let (public_seed, bytes) = bytes.split_at(PUBLIC_SEED_BYTES);
-        let keys = bytes.as_chunks::<VALUE_BYTES>().0.to_vec();
-        let keys = Self::new(epoch, public_seed.try_into().unwrap(), keys);
-        if keys.root != pinned_root {
-            return Err(AxError::InvalidPublicKeys);
-        }
-        Ok(keys)
-    }
-
-    fn new(epoch: AxEpoch, public_seed: PublicSeed, keys: Vec<OneTimeValue>) -> Self {
-        let root = epoch_root(epoch, &public_seed, &keys);
+        let table_root = epoch_root(epoch, &public_seed, &keys);
+        let rotation_key = rotation::public_key(secret_seed, &table_root);
         Self {
             epoch,
-            root,
+            table_root,
+            rotation_key,
             public_seed,
             keys,
         }
     }
 
+    /// Authenticates a distributed public table against a trusted validator epoch root.
+    pub fn from_bytes(epoch: AxEpoch, pinned_root: AxRoot, bytes: &[u8]) -> Result<Self, AxError> {
+        if bytes.len() != epoch.public_table_len() {
+            return Err(AxError::InvalidPublicKeys);
+        }
+        let (public_seed, bytes) = bytes.split_first_chunk::<PUBLIC_SEED_BYTES>().unwrap();
+        let (bytes, rotation_key) = bytes.split_last_chunk::<32>().unwrap();
+        let keys = bytes.as_chunks::<VALUE_BYTES>().0;
+        let table_root = epoch_root(epoch, public_seed, keys);
+        if rotation::commit(&table_root, rotation_key) != pinned_root {
+            return Err(AxError::InvalidPublicKeys);
+        }
+        Ok(Self {
+            epoch,
+            table_root,
+            rotation_key: *rotation_key,
+            public_seed: *public_seed,
+            keys: keys.to_vec(),
+        })
+    }
+
     /// Returns the Ax root to register before the epoch.
     pub fn root(&self) -> AxRoot {
-        self.root
+        rotation::commit(&self.table_root, &self.rotation_key)
     }
 
     /// Returns the slot range covered by this public key table.
@@ -308,12 +324,13 @@ impl AxEpochPublicKeys {
         self.epoch
     }
 
-    /// Serializes the public seed and ordered one-time public keys for pre-distribution.
+    /// Serializes the public seed, ordered one-time keys, and rotation key for gossip.
     pub fn to_bytes(&self) -> Vec<u8> {
         let keys = self.keys.as_flattened();
-        let mut bytes = Vec::with_capacity(PUBLIC_SEED_BYTES.saturating_add(keys.len()));
+        let mut bytes = Vec::with_capacity(self.epoch.public_table_len());
         bytes.extend_from_slice(&self.public_seed);
         bytes.extend_from_slice(keys);
+        bytes.extend_from_slice(&self.rotation_key);
         bytes
     }
 
@@ -393,7 +410,8 @@ impl AxSigner {
         journal.try_lock().map_err(io::Error::from)?;
         let file_len =
             usize::try_from(journal.metadata()?.len()).map_err(|_| AxError::InvalidJournal)?;
-        let key_count = epoch.key_count();
+        // The final journal index is reserved for authorizing the next epoch root.
+        let key_count = epoch.key_count().saturating_add(1);
         let entries_len = file_len
             .checked_sub(JOURNAL_HEADER_BYTES)
             .ok_or(AxError::InvalidJournal)?;
@@ -469,29 +487,34 @@ impl AxSigner {
                 Some(_) => continue,
                 None => {
                     let signature = self.sign_reserved(index, ordinal, message)?;
-                    let mut record = [0; JOURNAL_RECORD_BYTES];
-                    let (entry, authenticator) = record.split_at_mut(JOURNAL_ENTRY_BYTES);
-                    entry[..size_of::<u32>()].copy_from_slice(&index.to_le_bytes());
-                    entry[size_of::<u32>()..].copy_from_slice(&value);
-                    authenticator.copy_from_slice(&journal_authenticator(
-                        &self.secret_seed,
-                        &self.public_seed,
-                        entry,
-                    ));
-                    let persisted = self
-                        .journal
-                        .write_all(&record)
-                        .and_then(|()| self.journal.sync_data());
-                    if let Err(error) = persisted {
-                        self.journal_failed = true;
-                        return Err(error.into());
-                    }
-                    self.signed.insert(index, value);
+                    self.persist(index, value)?;
                     return Ok(signature);
                 }
             }
         }
         Err(AxError::Exhausted)
+    }
+
+    fn persist(&mut self, index: u32, value: AxRoot) -> Result<(), AxError> {
+        let mut record = [0; JOURNAL_RECORD_BYTES];
+        let (entry, authenticator) = record.split_at_mut(JOURNAL_ENTRY_BYTES);
+        entry[..size_of::<u32>()].copy_from_slice(&index.to_le_bytes());
+        entry[size_of::<u32>()..].copy_from_slice(&value);
+        authenticator.copy_from_slice(&journal_authenticator(
+            &self.secret_seed,
+            &self.public_seed,
+            entry,
+        ));
+        let persisted = self
+            .journal
+            .write_all(&record)
+            .and_then(|()| self.journal.sync_data());
+        if let Err(error) = persisted {
+            self.journal_failed = true;
+            return Err(error.into());
+        }
+        self.signed.insert(index, value);
+        Ok(())
     }
 
     fn sign_reserved(
@@ -501,36 +524,14 @@ impl AxSigner {
         message: AxMessage,
     ) -> Result<AxSignature, AxError> {
         let bytes = if let Some(block) = message.block() {
-            let payload = block.block_id.as_bytes();
-            let initial_randomizer = hashv(&[
-                b"AGAVE_AX_RANDOMIZER_V1",
+            let mut bytes = Box::new([0; AX_WOTS_SIGNATURE_BYTES]);
+            VOTE_WOTS.sign(
                 &self.secret_seed,
                 &self.public_seed,
-                &index.to_le_bytes(),
-                payload,
-            ]);
-            let initial_randomizer = u128::from_le_bytes(
-                initial_randomizer.as_bytes()[..RANDOMIZER_BYTES]
-                    .try_into()
-                    .unwrap(),
-            );
-            let (randomizer, digits) = (0..=u32::MAX)
-                .find_map(|counter| {
-                    let randomizer = initial_randomizer
-                        .wrapping_add(u128::from(counter))
-                        .to_le_bytes();
-                    let digits = message_digits(&self.public_seed, index, payload, &randomizer);
-                    valid_sum(&digits).then_some((randomizer, digits))
-                })
-                .ok_or(AxError::GrindingExhausted)?;
-            let mut bytes = Box::new([0; AX_WOTS_SIGNATURE_BYTES]);
-            bytes[..RANDOMIZER_BYTES].copy_from_slice(&randomizer);
-            let values = bytes[RANDOMIZER_BYTES..].as_chunks_mut::<VALUE_BYTES>().0;
-            for (chain, (&steps, output)) in digits.iter().zip(values).enumerate() {
-                let chain = chain as u8;
-                let value = secret_value(&self.secret_seed, &self.public_seed, index, chain);
-                *output = chain_value(&self.public_seed, index, chain, 0, steps, value);
-            }
+                index,
+                block.block_id.as_bytes(),
+                bytes.as_mut_slice(),
+            )?;
             SignatureBytes::Wots(bytes)
         } else {
             SignatureBytes::Reveal(secret_value(&self.secret_seed, &self.public_seed, index, 0))
@@ -576,46 +577,131 @@ fn chain_value(
     value
 }
 
-fn compress_chains(
-    seed: &PublicSeed,
-    index: u32,
-    tips: &[OneTimeValue; WOTS_CHAINS],
-) -> OneTimeValue {
-    hash24(&[
-        b"AGAVE_AX_WOTS_PK_V1",
-        seed,
-        &index.to_le_bytes(),
-        tips.as_flattened(),
-    ])
+/// WOTS-TS with fixed-size chain values, shared by votes and root rotations.
+struct Wots<const CHAINS: usize> {
+    digit_bits: usize,
+    target_sum: u16,
 }
 
-#[expect(
-    clippy::arithmetic_side_effects,
-    reason = "39 base-32 digits fit in the hash"
-)]
-fn message_digits(
-    seed: &PublicSeed,
-    index: u32,
-    payload: &AxRoot,
-    randomizer: &[u8; RANDOMIZER_BYTES],
-) -> [u8; WOTS_CHAINS] {
-    let digest = hashv(&[
-        b"AGAVE_AX_WOTS_MESSAGE_V1",
-        seed,
-        &index.to_le_bytes(),
-        payload,
-        randomizer,
-    ]);
-    std::array::from_fn(|chain| {
-        let bit = chain * 5;
-        let byte = bit / 8;
-        let word = u16::from_le_bytes(digest.as_bytes()[byte..byte + 2].try_into().unwrap());
-        ((word >> (bit % 8)) & u16::from(CHAIN_END)) as u8
-    })
-}
+impl<const CHAINS: usize> Wots<CHAINS> {
+    fn chain_end(&self) -> u8 {
+        (1u8 << self.digit_bits).saturating_sub(1)
+    }
 
-fn valid_sum(digits: &[u8; WOTS_CHAINS]) -> bool {
-    digits.iter().copied().map(u16::from).sum::<u16>() == TARGET_SUM
+    fn compress(seed: &PublicSeed, index: u32, tips: &[OneTimeValue; CHAINS]) -> AxRoot {
+        *hashv(&[
+            b"AGAVE_AX_WOTS_PK_V1",
+            seed,
+            &index.to_le_bytes(),
+            tips.as_flattened(),
+        ])
+        .as_bytes()
+    }
+
+    fn public_key(&self, secret: &AxRoot, seed: &PublicSeed, index: u32) -> AxRoot {
+        let tips = std::array::from_fn(|chain| {
+            let chain = chain as u8;
+            let value = secret_value(secret, seed, index, chain);
+            chain_value(seed, index, chain, 0, self.chain_end(), value)
+        });
+        Self::compress(seed, index, &tips)
+    }
+
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "39 base-32 or 32 base-64 digits fit in the hash"
+    )]
+    fn message_digits(
+        &self,
+        seed: &PublicSeed,
+        index: u32,
+        payload: &AxRoot,
+        randomizer: &[u8; RANDOMIZER_BYTES],
+    ) -> Option<[u8; CHAINS]> {
+        let digest = hashv(&[
+            b"AGAVE_AX_WOTS_MESSAGE_V1",
+            seed,
+            &index.to_le_bytes(),
+            payload,
+            randomizer,
+        ]);
+        let digits = std::array::from_fn(|chain| {
+            let bit = chain * self.digit_bits;
+            let byte = bit / 8;
+            let word = u16::from_le_bytes(digest.as_bytes()[byte..byte + 2].try_into().unwrap());
+            ((word >> (bit % 8)) & u16::from(self.chain_end())) as u8
+        });
+        (digits.iter().copied().map(u16::from).sum::<u16>() == self.target_sum).then_some(digits)
+    }
+
+    fn sign(
+        &self,
+        secret: &AxRoot,
+        seed: &PublicSeed,
+        index: u32,
+        payload: &AxRoot,
+        output: &mut [u8],
+    ) -> Result<(), AxError> {
+        let initial_randomizer = hashv(&[
+            b"AGAVE_AX_RANDOMIZER_V1",
+            secret,
+            seed,
+            &index.to_le_bytes(),
+            payload,
+        ]);
+        let initial_randomizer = u128::from_le_bytes(
+            initial_randomizer.as_bytes()[..RANDOMIZER_BYTES]
+                .try_into()
+                .unwrap(),
+        );
+        let (randomizer, digits) = (0..=u32::MAX)
+            .find_map(|counter| {
+                let randomizer = initial_randomizer
+                    .wrapping_add(u128::from(counter))
+                    .to_le_bytes();
+                let digits = self.message_digits(seed, index, payload, &randomizer)?;
+                Some((randomizer, digits))
+            })
+            .ok_or(AxError::GrindingExhausted)?;
+        output[..RANDOMIZER_BYTES].copy_from_slice(&randomizer);
+        let values = output[RANDOMIZER_BYTES..].as_chunks_mut::<VALUE_BYTES>().0;
+        for (chain, (&steps, output)) in digits.iter().zip(values).enumerate() {
+            let chain = chain as u8;
+            let value = secret_value(secret, seed, index, chain);
+            *output = chain_value(seed, index, chain, 0, steps, value);
+        }
+        Ok(())
+    }
+
+    fn recover(
+        &self,
+        seed: &PublicSeed,
+        index: u32,
+        payload: &AxRoot,
+        signature: &[u8],
+    ) -> Result<AxRoot, AxError> {
+        let (randomizer, values) = signature
+            .split_first_chunk::<RANDOMIZER_BYTES>()
+            .ok_or(AxError::InvalidSignature)?;
+        let (values, rest) = values.as_chunks::<VALUE_BYTES>();
+        if values.len() != CHAINS || !rest.is_empty() {
+            return Err(AxError::InvalidSignature);
+        }
+        let digits = self
+            .message_digits(seed, index, payload, randomizer)
+            .ok_or(AxError::InvalidSignature)?;
+        let tips = std::array::from_fn(|chain| {
+            chain_value(
+                seed,
+                index,
+                chain as u8,
+                digits[chain],
+                self.chain_end(),
+                values[chain],
+            )
+        });
+        Ok(Self::compress(seed, index, &tips))
+    }
 }
 
 fn recover_public_key(
@@ -627,28 +713,9 @@ fn recover_public_key(
     match (message.block(), &signature.bytes) {
         (None, SignatureBytes::Reveal(value)) => Ok(reveal_commitment(seed, index, value)),
         (Some(block), SignatureBytes::Wots(bytes)) => {
-            let (randomizer, values) = bytes.split_at(RANDOMIZER_BYTES);
-            let values = values.as_chunks::<VALUE_BYTES>().0;
-            let digits = message_digits(
-                seed,
-                index,
-                block.block_id.as_bytes(),
-                randomizer.try_into().unwrap(),
-            );
-            if !valid_sum(&digits) {
-                return Err(AxError::InvalidSignature);
-            }
-            let tips = std::array::from_fn(|chain| {
-                chain_value(
-                    seed,
-                    index,
-                    chain as u8,
-                    digits[chain],
-                    CHAIN_END,
-                    values[chain],
-                )
-            });
-            Ok(compress_chains(seed, index, &tips))
+            let key =
+                VOTE_WOTS.recover(seed, index, block.block_id.as_bytes(), bytes.as_slice())?;
+            Ok(key[..VALUE_BYTES].try_into().unwrap())
         }
         _ => Err(AxError::InvalidSignature),
     }
@@ -718,7 +785,7 @@ mod tests {
         let keys = signer.public_keys();
         // Reference values computed independently using Python hashlib and integer base-32 digits.
         assert_eq!(
-            keys.root(),
+            keys.table_root,
             [
                 0x42, 0x58, 0xda, 0x4a, 0x4e, 0x62, 0x85, 0x29, 0x0f, 0x54, 0xc9, 0x24, 0xad, 0xaa,
                 0x38, 0x97, 0x0d, 0xdb, 0xfc, 0x83, 0xd1, 0x2a, 0xdc, 0x05, 0xad, 0x51, 0x05, 0x7a,
@@ -767,7 +834,7 @@ mod tests {
         let bytes = keys.to_bytes();
         assert_eq!(
             bytes.len(),
-            PUBLIC_SEED_BYTES + 3 * KEYS_PER_SLOT * VALUE_BYTES
+            PUBLIC_SEED_BYTES + 3 * KEYS_PER_SLOT * VALUE_BYTES + size_of::<AxRoot>()
         );
         let different_epoch = AxEpoch::new(201, 3).unwrap();
         assert!(AxEpochPublicKeys::from_bytes(different_epoch, keys.root(), &bytes).is_err());

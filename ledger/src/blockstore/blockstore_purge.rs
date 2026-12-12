@@ -314,6 +314,8 @@ impl Blockstore {
             .delete_range_in_batch(write_batch, from_slot, to_slot);
 
         if purge_alt_columns {
+            self.ax_commitment_cf
+                .delete_range_in_batch(write_batch, from_slot, to_slot);
             // Purge all alternate columns
             self.alt_meta_cf
                 .delete_range_in_batch(write_batch, from_slot, to_slot);
@@ -393,6 +395,8 @@ impl Blockstore {
         self.alt_data_shred_cf
             .delete_file_in_range(from_slot, to_slot)?;
         self.alt_merkle_root_meta_cf
+            .delete_file_in_range(from_slot, to_slot)?;
+        self.ax_commitment_cf
             .delete_file_in_range(from_slot, to_slot)?;
         self.double_merkle_meta_cf
             .delete_file_in_range(from_slot, to_slot)

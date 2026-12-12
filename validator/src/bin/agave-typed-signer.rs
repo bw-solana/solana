@@ -9,8 +9,8 @@ use {
     },
     solana_commitment_config::CommitmentConfig,
     solana_entry::block_commitment::{
-        BLOCK_COMMITMENT_CONFIG, BlockCommitmentKeypair, COMMITMENT_REGISTRY_OWNER,
-        ax_epoch_key_address, commitment_config_address, commitment_key_address,
+        BLOCK_COMMITMENT_CONFIG, COMMITMENT_REGISTRY_OWNER, ax_epoch_key_address,
+        commitment_config_address,
     },
     solana_keypair::read_keypair_file,
     solana_message::{Message, VersionedMessage, v1, v2},
@@ -75,9 +75,7 @@ struct PrimordialAccount {
 }
 
 fn quantumglow_genesis(args: &ArgMatches<'_>) -> Result<(), Box<dyn Error>> {
-    let leader = read_keypair_file(args.value_of("LEADER_KEYPAIR").unwrap())?.pubkey();
     let vote = read_keypair_file(args.value_of("VOTE_KEYPAIR").unwrap())?.pubkey();
-    let block_key = BlockCommitmentKeypair::read(Path::new(args.value_of("KEYFILE").unwrap()))?;
     let key_directory = Path::new(args.value_of("KEY_DIRECTORY").unwrap());
     let accounts_path = Path::new(args.value_of("ACCOUNTS_YAML").unwrap());
     let epoch = args.value_of("epoch").unwrap().parse::<u64>()?;
@@ -116,7 +114,6 @@ fn quantumglow_genesis(args: &ArgMatches<'_>) -> Result<(), Box<dyn Error>> {
         let rent = Rent::default();
         let accounts: BTreeMap<_, _> = [
             (commitment_config_address(), BLOCK_COMMITMENT_CONFIG),
-            (commitment_key_address(&leader), &block_key.verifying_key()),
             (ax_epoch_key_address(&vote, epoch), &keys.root()),
         ]
         .into_iter()
@@ -188,12 +185,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             SubCommand::with_name("quantumglow-genesis")
                 .about("Generate Quantumglow genesis accounts and local Ax keys")
                 .arg(Arg::from_usage(
-                    "<LEADER_KEYPAIR> 'Validator identity keypair'",
-                ))
-                .arg(Arg::from_usage(
                     "<VOTE_KEYPAIR> 'Validator vote account keypair'",
                 ))
-                .arg(key_arg.clone().help("Block SLH-DSA-SHA2-128s keypair"))
                 .arg(Arg::from_usage(
                     "<KEY_DIRECTORY> 'New directory for local Ax files'",
                 ))

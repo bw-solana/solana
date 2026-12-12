@@ -252,6 +252,10 @@ pub mod columns {
     /// * index type: `(Slot, BlockLocation)`
     /// * value type: [`blockstore_meta::DoubleMerkleMeta`]
     pub struct DoubleMerkleMeta;
+
+    /// Detached Ax leader Notar signatures, indexed by (slot, double Merkle root).
+    #[derive(Debug)]
+    pub struct AxCommitment;
 }
 
 macro_rules! convert_column_index_to_key_bytes {
@@ -819,6 +823,33 @@ impl ColumnName for columns::AlternateMerkleRootMeta {
 }
 impl TypedColumn for columns::AlternateMerkleRootMeta {
     type Type = blockstore_meta::MerkleRootMeta;
+}
+
+impl Column for columns::AxCommitment {
+    // AxCommitment and AlternateSlotMeta share the same key type so reuse code here
+    type Index = <columns::AlternateSlotMeta as Column>::Index;
+    type Key = <columns::AlternateSlotMeta as Column>::Key;
+
+    #[inline]
+    fn key(index: &Self::Index) -> Self::Key {
+        <columns::AlternateSlotMeta as Column>::key(index)
+    }
+
+    fn index(key: &[u8]) -> Self::Index {
+        <columns::AlternateSlotMeta as Column>::index(key)
+    }
+
+    fn slot(index: Self::Index) -> Slot {
+        <columns::AlternateSlotMeta as Column>::slot(index)
+    }
+
+    fn as_index(slot: Slot) -> Self::Index {
+        <columns::AlternateSlotMeta as Column>::as_index(slot)
+    }
+}
+
+impl ColumnName for columns::AxCommitment {
+    const NAME: &'static str = "ax_commitment";
 }
 
 impl Column for columns::DoubleMerkleMeta {

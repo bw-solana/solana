@@ -78,21 +78,19 @@ fn make_and_insert_slot(blockstore: &Blockstore, slot: Slot, parent_slot: Slot) 
 #[test]
 fn test_quantumglow_replay_authenticates_entire_block() {
     use {
-        solana_account::Account,
-        solana_entry::block_commitment::{
-            BLOCK_COMMITMENT_CONFIG, BlockCommitmentKeypair, append_commitment,
+        crate::blockstore_processor::{
+            ConfirmationProgress, ProcessOptions, ReplayVerificationWorkerPool, process_single_slot,
         },
+        agave_votor_messages::{
+            ax::{AxEpoch, AxMessage, AxSigner},
+            migration::MigrationStatus,
+        },
+        solana_account::Account,
+        solana_entry::block_commitment::{BLOCK_COMMITMENT_CONFIG, ax_epoch_key_address},
         solana_leader_schedule::SlotLeader,
+        solana_runtime::installed_scheduler_pool::BankWithScheduler,
     };
 
-    // Generated with SLH-DSA-SHA2-128s seeds [1; 16], [2; 16], and [3; 16].
-    let mut key_bytes = [1; 64];
-    key_bytes[16..32].fill(2);
-    key_bytes[32..48].fill(3);
-    key_bytes[48..].copy_from_slice(&[
-        214, 39, 200, 186, 210, 98, 105, 150, 93, 58, 212, 12, 164, 69, 122, 38,
-    ]);
-    let block_key = BlockCommitmentKeypair::from_bytes(&key_bytes).unwrap();
     let shred_key = Keypair::new();
     let leader = SlotLeader {
         id: shred_key.pubkey(),
@@ -101,14 +99,21 @@ fn test_quantumglow_replay_authenticates_entire_block() {
     let GenesisConfigInfo {
         mut genesis_config, ..
     } = create_genesis_config(10_000);
+    let slots = 32;
+    genesis_config.epoch_schedule =
+        solana_epoch_schedule::EpochSchedule::custom(slots, slots, false);
+    let dir = tempfile::tempdir().unwrap();
+    let epoch = AxEpoch::new(0, slots as u32).unwrap();
+    let mut signer = AxSigner::initialize(epoch, [7; 32], dir.path().join("journal")).unwrap();
+    let keys = signer.public_keys();
     for (address, data) in [
         (
             commitment_config_address(),
             BLOCK_COMMITMENT_CONFIG.to_vec(),
         ),
         (
-            commitment_key_address(&leader.id),
-            block_key.verifying_key().to_vec(),
+            ax_epoch_key_address(&leader.vote_address, 0),
+            keys.root().to_vec(),
         ),
     ] {
         genesis_config.accounts.insert(
@@ -123,8 +128,6 @@ fn test_quantumglow_replay_authenticates_entire_block() {
     }
     let slot = 1;
     let bank = Bank::new_from_parent(Arc::new(Bank::new_for_tests(&genesis_config)), leader, slot);
-    let config = bank.get_account(&commitment_config_address()).unwrap();
-    assert!(commitment_enabled(config.owner(), config.data()));
     let header =
         wincode::serialize(&BlockComponent::new_block_header(0, BlockId::default())).unwrap();
     let tick = wincode::serialize(&BlockComponent::EntryBatch(create_ticks(
@@ -133,62 +136,118 @@ fn test_quantumglow_replay_authenticates_entire_block() {
         Hash::default(),
     )))
     .unwrap();
-    let mut hasher = BlockBodyHasher::default();
-    hasher.update_component(&header);
-    hasher.update_component(&tick);
-    let signature = block_key.sign(slot, &leader.id, &hasher.digest());
-    let mut terminal = tick.clone();
-    append_commitment(&mut terminal, &signature);
-    let mut altered_header = header.clone();
-    *altered_header.last_mut().unwrap() ^= 1;
-    let mut misplaced = header.clone();
-    append_commitment(&mut misplaced, &signature);
-
     let terminal_index = DATA_SHREDS_PER_FEC_BLOCK as u32;
     let shredder = Shredder::new(slot, 0, 0, 0).unwrap();
-    for (prefix, end) in [
-        (&header, &terminal),
-        (&altered_header, &terminal),
-        (&header, &tick),
-        (&misplaced, &terminal),
-    ] {
-        let ledger_path = get_tmp_ledger_path_auto_delete!();
-        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
-        let mut parent_root = Hash::default();
-        for (index, payload) in [(0, prefix), (terminal_index, end)] {
-            let shreds = shredder
-                .make_shreds_from_data_slice(
-                    &shred_key,
-                    payload,
-                    index == terminal_index,
-                    parent_root,
-                    index,
-                    index,
-                    &mut ProcessShredsStats::default(),
-                )
-                .unwrap();
-            let first = &shreds[0];
-            parent_root = first.merkle_root().unwrap();
-            assert!(shreds.iter().all(|shred| {
+    let ledger_path = get_tmp_ledger_path_auto_delete!();
+    let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+    let mut parent_root = Hash::default();
+    for (index, payload) in [(0, &header), (terminal_index, &tick)] {
+        let shreds = shredder
+            .make_shreds_from_data_slice(
+                &shred_key,
+                payload,
+                index == terminal_index,
+                parent_root,
+                index,
+                index,
+                &mut ProcessShredsStats::default(),
+            )
+            .unwrap();
+        let first = &shreds[0];
+        parent_root = first.merkle_root().unwrap();
+        assert!(
+            shreds.iter().all(|shred| {
                 shred.verify(&leader.id) && shred.signature() == first.signature()
-            }));
-            blockstore.insert_shreds(shreds, true).unwrap();
-        }
-
-        // Replay starting above shred zero must still authenticate the earlier component.
-        let result =
-            blockstore.get_slot_component_views_for_replay(&bank, u64::from(terminal_index), false);
-        if prefix == &header && end == &terminal {
-            let (components, ranges, is_full) = result.unwrap();
-            assert_eq!(components.len(), 1);
-            assert_eq!(ranges, [terminal_index..2 * terminal_index]);
-            assert!(is_full);
-        } else if prefix == &misplaced {
-            assert_matches!(result, Err(BlockstoreError::InvalidShredData(_)));
-        } else {
-            assert_matches!(result, Err(BlockstoreError::InvalidBlockCommitment(1, _)));
-        }
+            })
+        );
+        blockstore.insert_shreds(shreds, true).unwrap();
     }
+    let bank = BankWithScheduler::new_without_scheduler(Arc::new(bank));
+    let startup = |store: &Blockstore| {
+        process_single_slot(
+            store,
+            &bank,
+            0,
+            &ReplayVerificationWorkerPool::new(std::num::NonZeroUsize::MIN),
+            &ProcessOptions {
+                skip_inter_slot_verification: true,
+                ..Default::default()
+            },
+            &mut ConfirmationProgress::default(),
+            None,
+            None,
+            &mut solana_svm_timings::ExecuteTimings::default(),
+            &MigrationStatus::default(),
+        )
+    };
+    let read = |store: &Blockstore| {
+        store.get_slot_component_views_for_replay(&bank, u64::from(terminal_index), false)
+    };
+    // Complete shreds alone do not authorize replay of the final tick.
+    assert!(read(&blockstore).unwrap().is_none());
+    assert!(startup(&blockstore).is_err());
+    assert!(!blockstore.is_dead(slot));
+    let block = Block {
+        slot,
+        block_id: blockstore
+            .get_double_merkle_root(slot, BlockLocation::Original)
+            .unwrap()
+            .unwrap()
+            .into(),
+    };
+    let now = std::time::Instant::now();
+    assert_eq!(
+        blockstore.next_ax_repair(0, now + std::time::Duration::from_secs(1)),
+        Some((block, 0))
+    );
+    assert!(blockstore.requested_ax_repair(block));
+    let vote = leader.vote_address;
+    let mut corrupted = keys.to_bytes();
+    corrupted[64] ^= 1;
+    assert!(
+        blockstore
+            .ax_keys(&bank, vote, 0, Some(&corrupted))
+            .is_err()
+    );
+    assert!(blockstore.ax_keys(&bank, vote, 0, None).is_err());
+    blockstore
+        .ax_keys(&bank, vote, 0, Some(&keys.to_bytes()))
+        .unwrap();
+    let wrong = signer.sign(AxMessage::NotarApproval(block)).unwrap();
+    blockstore.store_ax_commitment(block, &wrong).unwrap();
+    assert!(!blockstore.requested_ax_repair(block));
+    assert_matches!(
+        read(&blockstore),
+        Err(BlockstoreError::InvalidBlockCommitment(1, _))
+    );
+    assert!(startup(&blockstore).is_err());
+    assert!(blockstore.is_dead(slot));
+    blockstore.remove_dead_slot(slot).unwrap();
+    let sig = signer.sign(AxMessage::Notar(block)).unwrap();
+    blockstore.store_ax_commitment(block, &sig).unwrap();
+    let unrelated = Block {
+        slot,
+        block_id: BlockId::new_unique(),
+    };
+    blockstore.store_ax_commitment(unrelated, &sig).unwrap();
+    assert!(
+        blockstore
+            .has_ax_commitment(&bank, vote, unrelated)
+            .is_err()
+    );
+    assert!(
+        blockstore
+            .has_ax_commitment(&bank, Pubkey::new_unique(), block)
+            .is_err()
+    );
+    drop(blockstore);
+    // Offline replay reauthenticates the cached public table and detached vote.
+    let reopened = Blockstore::open(ledger_path.path()).unwrap();
+    let (components, ranges, full) = read(&reopened).unwrap().unwrap();
+    assert_eq!(components.len(), 1);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges[0], terminal_index..2 * terminal_index);
+    assert!(full);
 }
 
 fn create_update_parent_shreds_with_shred_parent(

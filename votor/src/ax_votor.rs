@@ -1,29 +1,32 @@
-//! Ax vote transport and authentication against the genesis-pinned epoch roots.
+//! Ax vote transport and authentication against the rooted bank’s Ax registry.
 
 use {
     agave_bls_sigverify::bls_sigverifier::MAX_VOTE_SLOT_DISTANCE_FROM_ROOT,
     agave_votor_messages::{
         ax::{
-            AX_REVEAL_SIGNATURE_BYTES, AX_WOTS_SIGNATURE_BYTES, AxEpoch, AxEpochPublicKeys,
-            AxMessage, AxSignature, AxSigner,
+            AX_REVEAL_SIGNATURE_BYTES, AX_WOTS_SIGNATURE_BYTES, AxEpochPublicKeys, AxMessage,
+            AxSignature, AxSigner,
         },
         consensus_message::{Block, BlockId},
     },
-    agave_votor_transport::endpoint::EgressMessage,
+    agave_votor_transport::endpoint::{Datagram, EgressMessage},
     bytes::Bytes,
     crossbeam_channel::{Receiver, Sender, bounded},
     parking_lot::Mutex,
-    solana_account::ReadableAccount,
     solana_clock::{Epoch, Slot},
-    solana_entry::block_commitment::{ax_epoch_key_address, parse_registered_key},
     solana_hash::Hash,
+    solana_ledger::{
+        blockstore::{Blockstore, ax::epoch_range},
+        leader_schedule_cache::LeaderScheduleCache,
+    },
     solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
     std::{
-        collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry},
+        collections::{BTreeMap, VecDeque},
         fs, io,
         path::PathBuf,
         sync::Arc,
+        time::{Duration, Instant},
     },
     tokio::sync::mpsc,
 };
@@ -34,6 +37,64 @@ const MAX_PACKET_LEN: usize = WIRE_HEADER_LEN + 32 + AX_WOTS_SIGNATURE_BYTES;
 const MAX_PARENT_READY_LOOKAHEAD: Slot = 40;
 const OWN_QUEUE_CAPACITY: usize = 1024;
 const MAX_FLUSH_MESSAGES: usize = 64;
+
+// QUIC authenticates the requesting peer. A request never carries stake or
+// a return address. The response is the original leader's normal Notar packet.
+const REPAIR_MAGIC: &[u8] = b"AxR\x01";
+
+fn repair_request(block: Block, version: u16) -> Bytes {
+    Bytes::from(
+        [
+            REPAIR_MAGIC,
+            &version.to_le_bytes(),
+            &block.slot.to_le_bytes(),
+            block.block_id.as_bytes(),
+        ]
+        .concat(),
+    )
+}
+
+fn decode_repair(bytes: &[u8], version: u16) -> Option<Block> {
+    let bytes = bytes
+        .strip_prefix(REPAIR_MAGIC)?
+        .strip_prefix(version.to_le_bytes().as_slice())?;
+    let (slot, id) = bytes.split_first_chunk::<8>()?;
+    Some(Block {
+        slot: Slot::from_le_bytes(*slot),
+        block_id: Hash::new_from_array(id.try_into().ok()?).into(),
+    })
+}
+
+// Bound both database reads and responses, even across many authenticated peers.
+#[derive(Default)]
+struct RepairBudget {
+    window: Option<Instant>,
+    total: u32,
+    peers: BTreeMap<Pubkey, u32>,
+}
+
+impl RepairBudget {
+    fn admit(&mut self, peer: Pubkey, now: Instant) -> bool {
+        if self
+            .window
+            .is_none_or(|start| now.duration_since(start) >= Duration::from_secs(1))
+        {
+            self.window = Some(now);
+            self.total = 0;
+            self.peers.clear();
+        }
+        if self.total >= 64 {
+            return false;
+        }
+        let count = self.peers.entry(peer).or_default();
+        if *count >= 16 {
+            return false;
+        }
+        *count = count.saturating_add(1);
+        self.total = self.total.saturating_add(1);
+        true
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct VerifiedAxMessage {
@@ -214,13 +275,17 @@ pub struct AxVotor {
     own_sender: Sender<VerifiedAxMessage>,
     own_receiver: Receiver<VerifiedAxMessage>,
     signers: Mutex<BTreeMap<Epoch, AxSigner>>,
-    public_keys: Mutex<HashMap<(Pubkey, Epoch), Arc<AxEpochPublicKeys>>>,
+    blockstore: Arc<Blockstore>,
+    leaders: Arc<LeaderScheduleCache>,
     outbox: Mutex<AxOutbox>,
+    repair_budget: Mutex<RepairBudget>,
 }
 
 impl AxVotor {
     pub fn new(
         directory: PathBuf,
+        blockstore: Arc<Blockstore>,
+        leaders: Arc<LeaderScheduleCache>,
         vote_account: Option<Pubkey>,
         shred_version: u16,
         egress: mpsc::Sender<EgressMessage>,
@@ -240,38 +305,63 @@ impl AxVotor {
             own_sender,
             own_receiver,
             signers: Mutex::default(),
-            public_keys: Mutex::default(),
+            blockstore,
+            leaders,
             outbox: Mutex::default(),
+            repair_budget: Mutex::default(),
         })
     }
 
-    fn keys(
+    /// A Notar by the scheduled leader doubles as its block commitment.
+    /// A different staked validator's Notar counts as a vote only.
+    fn record_leader_vote(
         &self,
         bank: &Bank,
         vote_account: Pubkey,
-        epoch: Epoch,
-    ) -> io::Result<Arc<AxEpochPublicKeys>> {
-        let mut keys = self.public_keys.lock();
-        keys.retain(|&(_, epoch), _| epoch >= bank.epoch().saturating_sub(1));
-        let entry = match keys.entry((vote_account, epoch)) {
-            Entry::Occupied(entry) => return Ok(Arc::clone(entry.get())),
-            Entry::Vacant(entry) => entry,
-        };
-        let account = bank
-            .get_account(&ax_epoch_key_address(&vote_account, epoch))
-            .ok_or_else(|| io::Error::other("missing Ax epoch root in genesis registry"))?;
-        let root = parse_registered_key(account.owner(), account.data())
-            .ok_or_else(|| io::Error::other("invalid Ax epoch root in genesis registry"))?;
-        let bytes = fs::read(self.path(vote_account, epoch, "public"))?;
-        let table = AxEpochPublicKeys::from_bytes(Self::epoch(bank, epoch)?, root, &bytes)
-            .map_err(io::Error::other)?;
-        Ok(Arc::clone(entry.insert(Arc::new(table))))
+        message: AxMessage,
+        signature: &AxSignature,
+    ) -> io::Result<bool> {
+        if let AxMessage::Notar(block) = message
+            && let Some(leader) = self.leaders.slot_leader_at(block.slot, Some(bank))
+            && leader.vote_address == vote_account
+        {
+            let fresh = self
+                .blockstore
+                .store_ax_commitment(block, signature)
+                .map_err(io::Error::other)?;
+            if fresh && self.vote_account == Some(vote_account) {
+                log::info!(
+                    "Signed Ax leader commitment slot={} id={}",
+                    block.slot,
+                    block.block_id
+                );
+            }
+            return Ok(fresh);
+        }
+        Ok(false)
     }
 
-    fn epoch(bank: &Bank, epoch: Epoch) -> io::Result<AxEpoch> {
-        let schedule = bank.epoch_schedule();
-        let slots = u32::try_from(schedule.get_slots_in_epoch(epoch)).map_err(io::Error::other)?;
-        AxEpoch::new(schedule.get_first_slot_in_epoch(epoch), slots).map_err(io::Error::other)
+    pub(crate) fn has_commitment(&self, bank: &Bank, block: Block) -> bool {
+        self.leaders
+            .slot_leader_at(block.slot, Some(bank))
+            .is_some_and(|leader| {
+                self.blockstore
+                    .has_ax_commitment(bank, leader.vote_address, block)
+                    .unwrap_or(false)
+            })
+    }
+
+    pub fn sign_rotation(&self, bank: &Bank, next_root: [u8; 32]) -> io::Result<Vec<u8>> {
+        let vote = self
+            .vote_account
+            .ok_or_else(|| io::Error::other("no local Ax voter"))?;
+        let epoch = bank.epoch();
+        let keys = self.blockstore.ax_keys(bank, vote, epoch, None)?;
+        let mut signers = self.signers.lock();
+        let signer = self.signer(bank, vote, epoch, &keys, &mut signers)?;
+        signer
+            .sign_rotation_with_keys(&keys, next_root)
+            .map_err(io::Error::other)
     }
 
     fn path(&self, vote_account: Pubkey, epoch: Epoch, kind: &str) -> PathBuf {
@@ -295,7 +385,7 @@ impl AxVotor {
                     .try_into()
                     .map_err(|_| io::Error::other("expected a 32-byte Ax epoch seed"))?;
                 let signer = AxSigner::open(
-                    Self::epoch(bank, epoch)?,
+                    epoch_range(bank, epoch)?,
                     seed,
                     self.path(vote_account, epoch, "journal"),
                 )
@@ -314,7 +404,10 @@ impl AxVotor {
     pub fn validate_local(&self, bank: &Bank) -> io::Result<()> {
         if let Some(vote_account) = self.vote_account {
             let epoch = bank.epoch();
-            let keys = self.keys(bank, vote_account, epoch)?;
+            let bytes = fs::read(self.path(vote_account, epoch, "public"))?;
+            let keys = self
+                .blockstore
+                .ax_keys(bank, vote_account, epoch, Some(&bytes))?;
             self.signer(bank, vote_account, epoch, &keys, &mut self.signers.lock())?;
         }
         Ok(())
@@ -324,12 +417,67 @@ impl AxVotor {
         self.own_receiver.clone()
     }
 
+    /// Called on a bounded cadence by the consensus service. Try a different
+    /// ranked validator on each retry in case the leader is unavailable.
+    pub(crate) fn repair_missing(&self, bank: &Bank, node: Pubkey, now: Instant) {
+        let Some((block, attempt)) = self.blockstore.next_ax_repair(bank.slot(), now) else {
+            return;
+        };
+        let Some(stakes) = bank.get_rank_map(bank.slot()) else {
+            return;
+        };
+        let peers: Vec<_> = stakes
+            .iter()
+            .map(|(_, voter)| voter.node_pubkey)
+            .filter(|peer| *peer != node)
+            .collect();
+        let index = attempt.wrapping_add(block.slot as usize);
+        if let Some(index) = index.checked_rem(peers.len()) {
+            let _ = self.egress.try_send(EgressMessage::Unicast {
+                peer: peers[index],
+                message: repair_request(block, self.shred_version),
+            });
+        }
+    }
+
+    fn reply_to_repair(&self, bank: &Bank, peer: Pubkey, block: Block) -> Option<()> {
+        if block.slot.abs_diff(bank.slot()) > MAX_VOTE_SLOT_DISTANCE_FROM_ROOT
+            || !self.repair_budget.lock().admit(peer, Instant::now())
+        {
+            return None;
+        }
+        let leader = self.leaders.slot_leader_at(block.slot, Some(bank))?;
+        let rank = *bank
+            .get_rank_map(block.slot)?
+            .get_rank_for_vote_pubkey(&leader.vote_address)?;
+        let signature = self
+            .blockstore
+            .ax_commitment(bank, leader.vote_address, block)
+            .ok()??;
+        let packet = AxPacket {
+            rank,
+            message: AxMessage::Notar(block),
+            signature,
+        };
+        self.egress
+            .try_send(EgressMessage::Unicast {
+                peer,
+                message: packet.encode(self.shred_version),
+            })
+            .ok()
+    }
+
     pub(crate) fn verify(
         &self,
         bank: &Bank,
         highest_parent_ready: Slot,
-        bytes: &[u8],
+        datagram: &Datagram,
     ) -> Option<VerifiedAxMessage> {
+        let bytes = &datagram.message;
+        if let Some(block) = decode_repair(bytes, self.shred_version) {
+            let _ = self.reply_to_repair(bank, datagram.peer_pubkey, block);
+            return None;
+        }
         let packet = AxPacket::decode(bytes, self.shred_version)?;
         let slot = packet.message.slot();
         if !Self::admit_slot(slot, bank.slot(), highest_parent_ready) {
@@ -338,8 +486,32 @@ impl AxVotor {
         let stakes = bank.get_rank_map(slot)?;
         let entry = stakes.get_pubkey_stake_entry(packet.rank.into())?;
         let epoch = bank.epoch_schedule().get_epoch(slot);
-        let keys = self.keys(bank, entry.vote_account_pubkey, epoch).ok()?;
+        let keys = self
+            .blockstore
+            .ax_keys(bank, entry.vote_account_pubkey, epoch, None)
+            .ok()?;
         keys.verify(packet.message, &packet.signature).ok()?;
+        // A repaired commitment is for a lagging node. Do not amplify the
+        // unicast exchange into another cluster-wide broadcast.
+        let repaired = matches!(packet.message, AxMessage::Notar(block)
+            if self.blockstore.requested_ax_repair(block));
+        if self
+            .record_leader_vote(
+                bank,
+                entry.vote_account_pubkey,
+                packet.message,
+                &packet.signature,
+            )
+            .ok()?
+            && !repaired
+        {
+            // Forward the authenticated leader's exact vote once. This gives
+            // peers a second path when a direct QUIC datagram goes missing.
+            // Repeated copies are deduplicated by block ID and voter rank.
+            let _ = self
+                .egress
+                .try_send(EgressMessage::Broadcast(bytes.clone()));
+        }
         Some(VerifiedAxMessage {
             message: packet.message,
             rank: packet.rank,
@@ -382,12 +554,13 @@ impl AxVotor {
             ));
         }
         let epoch = bank.epoch_schedule().get_epoch(slot);
-        let keys = self.keys(bank, vote_account, epoch)?;
+        let keys = self.blockstore.ax_keys(bank, vote_account, epoch, None)?;
         let mut signers = self.signers.lock();
         let signer = self.signer(bank, vote_account, epoch, &keys, &mut signers)?;
         let signature = signer.sign(message).map_err(io::Error::other)?;
         keys.verify(message, &signature).map_err(io::Error::other)?;
         drop(signers);
+        self.record_leader_vote(bank, vote_account, message, &signature)?;
 
         let ordinal = signature.ordinal();
         let bytes = AxPacket {
@@ -430,6 +603,124 @@ impl AxVotor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ax_repair_unicasts_and_reauthenticates_original_leader_vote() {
+        use {
+            agave_votor_messages::ax::AxEpoch,
+            solana_account::Account,
+            solana_entry::block_commitment::{COMMITMENT_REGISTRY_OWNER, ax_epoch_key_address},
+            solana_epoch_schedule::EpochSchedule,
+            solana_runtime::genesis_utils::{
+                ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts,
+            },
+            solana_signer::Signer,
+        };
+        let validators = [ValidatorVoteKeypairs::new_rand()];
+        let vote = validators[0].vote_keypair.pubkey();
+        let mut config = create_genesis_config_with_vote_accounts(
+            10_000_000_000,
+            &validators,
+            vec![1_000_000_000],
+        )
+        .genesis_config;
+        config.epoch_schedule = EpochSchedule::custom(32, 32, false);
+        let dir = tempfile::tempdir().unwrap();
+        let mut signer = AxSigner::initialize(
+            AxEpoch::new(0, 32).unwrap(),
+            [7; 32],
+            dir.path().join("journal"),
+        )
+        .unwrap();
+        let keys = signer.public_keys();
+        config.accounts.insert(
+            ax_epoch_key_address(&vote, 0),
+            Account {
+                lamports: 10_000_000,
+                owner: COMMITMENT_REGISTRY_OWNER,
+                data: keys.root().to_vec(),
+                ..Default::default()
+            },
+        );
+        let bank = Bank::new_for_tests(&config);
+        let leaders = Arc::new(LeaderScheduleCache::new_from_bank(&bank));
+        let make_votor = |name: &str| {
+            let store = Arc::new(Blockstore::open(&dir.path().join(name)).unwrap());
+            store
+                .ax_keys(&bank, vote, 0, Some(&keys.to_bytes()))
+                .unwrap();
+            let (tx, rx) = mpsc::channel(4);
+            (
+                AxVotor::new(
+                    dir.path().to_path_buf(),
+                    store,
+                    leaders.clone(),
+                    None,
+                    9,
+                    tx,
+                )
+                .unwrap(),
+                rx,
+            )
+        };
+        let (server, mut rx) = make_votor("server");
+        let (client, _) = make_votor("client");
+        let block = Block::new_unique(1);
+        let signature = signer.sign(AxMessage::Notar(block)).unwrap();
+        server
+            .blockstore
+            .store_ax_commitment(block, &signature)
+            .unwrap();
+        let request = Datagram {
+            peer_pubkey: Pubkey::new_unique(),
+            peer_address: "127.0.0.1:1234".parse().unwrap(),
+            message: repair_request(block, 9),
+        };
+        assert!(server.verify(&bank, 0, &request).is_none());
+        let EgressMessage::Unicast { peer, message } = rx.try_recv().unwrap() else {
+            panic!("expected a unicast repair response");
+        };
+        assert_eq!(peer, request.peer_pubkey);
+        let mut tampered = message.to_vec();
+        *tampered.last_mut().unwrap() ^= 1;
+        let mut reply = Datagram {
+            peer_pubkey: Pubkey::new_unique(),
+            peer_address: "127.0.0.1:1235".parse().unwrap(),
+            message: tampered.into(),
+        };
+        assert!(client.verify(&bank, 0, &reply).is_none());
+        assert!(!client.has_commitment(&bank, block));
+        reply.message = message;
+        assert_eq!(
+            client.verify(&bank, 0, &reply).unwrap().message,
+            AxMessage::Notar(block)
+        );
+        assert!(client.has_commitment(&bank, block));
+    }
+
+    #[test]
+    fn ax_repair_requests_are_distinct_exact_and_rate_limited() {
+        let block = Block::new_unique(42);
+        let bytes = repair_request(block, 9);
+        assert_eq!(decode_repair(&bytes, 9), Some(block));
+        assert_eq!(decode_repair(&bytes, 8), None);
+        assert_eq!(decode_repair(&bytes[..45], 9), None);
+        assert_eq!(decode_repair(&[bytes.as_ref(), &[0]].concat(), 9), None);
+        assert!(AxPacket::decode(&bytes, 9).is_none());
+
+        let now = Instant::now();
+        let mut budget = RepairBudget::default();
+        let peer = Pubkey::new_unique();
+        for _ in 0..16 {
+            assert!(budget.admit(peer, now));
+        }
+        assert!(!budget.admit(peer, now));
+        for _ in 16..64 {
+            assert!(budget.admit(Pubkey::new_unique(), now));
+        }
+        assert!(!budget.admit(Pubkey::new_unique(), now));
+        assert!(budget.admit(peer, now + Duration::from_secs(1)));
+    }
 
     #[test]
     fn ax_packets_round_trip_with_exact_signature_lengths() {

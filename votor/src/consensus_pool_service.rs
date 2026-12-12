@@ -297,6 +297,9 @@ impl ConsensusPoolService {
 
         // Track pending safe-to-notar blocks for intrawindow slots.
         let mut pending_safe_to_notar = HashSet::new();
+        let mut awaiting_commitment = HashSet::new();
+        const REPAIR_INTERVAL: Duration = Duration::from_millis(50);
+        let mut repair_poll = Instant::now();
 
         // Ingest votes into consensus pool and notify voting loop of new events
         while !ctx.exit.load(Ordering::Relaxed) {
@@ -346,13 +349,38 @@ impl ConsensusPoolService {
                 &mut events,
                 stats,
             )?;
+            if let Some(ax) = &ctx.ax {
+                // A quorum observation may race the detached leader vote.
+                // Recheck deferred fallback votes on subsequent arrivals.
+                let root = ctx.sharable_banks.root();
+                if repair_poll.elapsed() >= REPAIR_INTERVAL {
+                    repair_poll = Instant::now();
+                    ax.repair_missing(&root, ctx.cluster_info.id(), repair_poll);
+                }
+                events.extend(awaiting_commitment.drain().map(VotorEvent::SafeToNotar));
+                events.retain(|event| {
+                    if let VotorEvent::SafeToNotar(block) = event
+                        && !ax.has_commitment(&root, *block)
+                    {
+                        if block.slot > root.slot() {
+                            awaiting_commitment.insert(*block);
+                        }
+                        return false;
+                    }
+                    true
+                });
+            }
             let my_pubkey = ctx.cluster_info.id();
             for event in events.drain(..) {
                 blocking_send(&my_pubkey, &ctx.event_sender, event, "event_sender")?;
             }
 
             let wait_timeout = if pending_safe_to_notar.is_empty() {
-                Duration::from_secs(1)
+                if ctx.ax.is_some() {
+                    REPAIR_INTERVAL
+                } else {
+                    Duration::from_secs(1)
+                }
             } else {
                 // If there are pending blocks that are waiting for repair in order to emit
                 // SafeToNotar events, use a shorter timeout
@@ -714,7 +742,7 @@ impl ConsensusPoolService {
         };
         let root_bank = ctx.sharable_banks.root();
         consensus_pool.maybe_prune(root_bank.slot());
-        if let Some(sender) = &ctx.ax_repair_sender
+        if message.message.slot() > root_bank.slot()
             && matches!(
                 message.message,
                 AxMessage::Notar(_) | AxMessage::NotarFallback(_)
@@ -722,10 +750,21 @@ impl ConsensusPoolService {
             && let Some(stakes) = root_bank.get_rank_map(message.message.slot())
             && let Some(voter) = stakes.get_pubkey_stake_entry(message.rank.into())
         {
-            let _ = sender.try_send((
-                message.message.slot(),
-                VoteAccountPubkeys::Owned(vec![voter.vote_account_pubkey]),
-            ));
+            if let AxMessage::Notar(block) = message.message
+                && ctx
+                    .leader_schedule_cache
+                    .slot_leader_at(block.slot, Some(&root_bank))
+                    .is_some_and(|leader| leader.vote_address == voter.vote_account_pubkey)
+                && consensus_pool.observe_ax_leader(block)
+            {
+                events.push(VotorEvent::LeaderEquivocated(block.slot));
+            }
+            if let Some(sender) = &ctx.ax_repair_sender {
+                let _ = sender.try_send((
+                    message.message.slot(),
+                    VoteAccountPubkeys::Owned(vec![voter.vote_account_pubkey]),
+                ));
+            }
         }
         let before = consensus_pool.highest_finalized_slot();
         for approval in consensus_pool.add_ax_message(&root_bank, message, events) {
@@ -766,7 +805,7 @@ impl ConsensusPoolService {
                     && let Some(msg) = ax.verify(
                         &ctx.sharable_banks.root(),
                         ctx.highest_parent_ready.read().unwrap().0,
-                        &msg.message,
+                        &msg,
                     )
                 {
                     Self::apply_ax_message(ctx, consensus_pool, msg, events, standstill_timer, stats);

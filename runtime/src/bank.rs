@@ -246,6 +246,7 @@ use {
 
 mod accounts_lt_hash;
 mod address_lookup_table;
+pub mod ax_registry;
 pub mod bank_hash_details;
 pub mod builtins;
 mod check_transactions;
@@ -6468,6 +6469,7 @@ impl Bank {
     }
 
     fn add_active_builtin_programs(&mut self) {
+        ax_registry::install_if_enabled(self);
         for builtin in BUILTINS.iter() {
             // The `builtin_is_bpf` flag is used to handle the case where a
             // builtin is scheduled to be enabled by one feature gate and

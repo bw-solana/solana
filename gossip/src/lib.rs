@@ -1,6 +1,7 @@
 #![cfg(feature = "agave-unstable-api")]
 #![allow(clippy::arithmetic_side_effects)]
 
+mod ax_gossip;
 pub mod cluster_info;
 pub mod cluster_info_metrics;
 pub mod contact_info;

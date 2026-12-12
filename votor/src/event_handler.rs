@@ -359,7 +359,8 @@ impl EventHandler {
                     &mut local_context.stats,
                 );
                 if vctx.ax.is_none()
-                    && let Some(parent_block) = Self::add_missing_parent_ready(block, ctx, vctx, local_context)
+                    && let Some(parent_block) =
+                        Self::add_missing_parent_ready(block, ctx, vctx, local_context)
                 {
                     Self::handle_parent_ready_event(
                         slot,
@@ -412,6 +413,19 @@ impl EventHandler {
                 if vctx.vote_history.voted(slot) || local_context.received_shred.contains(&slot) {
                     return Ok(votes);
                 }
+                Self::try_skip_window(
+                    &local_context.my_pubkey,
+                    slot,
+                    &mut local_context.pending_blocks,
+                    vctx,
+                    &mut votes,
+                )?;
+            }
+
+            VotorEvent::LeaderEquivocated(slot) => {
+                warn!("Conflicting Ax leader commitments at slot {slot}");
+                // Even if we already voted for this slot, skip the unvoted
+                // remainder of the window. try_skip_window respects vote history.
                 Self::try_skip_window(
                     &local_context.my_pubkey,
                     slot,
@@ -950,7 +964,15 @@ impl EventHandler {
         voting_context: &mut VotingContext,
         votes: &mut Vec<BLSOp>,
     ) -> Result<(), VoteError> {
-        if let Some(ax) = &voting_context.ax {
+        if let Some(ax) = voting_context.ax.clone() {
+            // Votes can enter the journal before their epoch table becomes
+            // available. Retry them as well as refreshing the signed outbox.
+            for vote in voting_context
+                .vote_history
+                .votes_cast_since(highest_finalized_slot)
+            {
+                create_and_send_own_vote_message(vote, voting_context, true)?;
+            }
             ax.refresh(voting_context.sharable_banks.root().slot());
             return Ok(());
         }

@@ -1,6 +1,6 @@
 use {
     agave_banking_stage_ingress_types::{BankingPacketBatch, BankingPacketReceiver},
-    crossbeam_channel::{Receiver, SendError, TrySendError, bounded},
+    crossbeam_channel::{Receiver, SendError, Sender, TrySendError, bounded},
     solana_streamer::{evicting_sender::EvictingSender, streamer::ChannelSend},
 };
 
@@ -15,6 +15,8 @@ const NON_VOTE_CHANNEL_CAPACITY: usize = 1024 * 16;
 /// A small grouping struct to temporarily hold banking packet channel senders and receivers with
 /// different source labels for the banking stage setup.
 pub struct Channels {
+    pub(crate) forward_stage_sender: Sender<BankingPacketBatch>,
+    pub(crate) forward_stage_receiver: Receiver<BankingPacketBatch>,
     pub non_vote_sender: BankingPacketSender,
     pub non_vote_receiver: BankingPacketReceiver,
     pub tpu_vote_sender: BankingPacketSender,
@@ -23,12 +25,41 @@ pub struct Channels {
     pub gossip_vote_receiver: BankingPacketReceiver,
 }
 
+/// Feed verified, locally generated registry transactions into both TPU
+/// paths. A staked voter can register even if it has no leader windows.
+pub(crate) struct AxTransactionSender {
+    banking: BankingPacketSender,
+    forward: Sender<BankingPacketBatch>,
+}
+
+impl AxTransactionSender {
+    pub(crate) fn send(
+        &self,
+        batch: BankingPacketBatch,
+    ) -> Result<(), SendError<BankingPacketBatch>> {
+        self.banking.send(batch.clone())?;
+        // Forwarding is best effort. The epoch service resubmits until rooted.
+        let _ = self.forward.try_send(batch);
+        Ok(())
+    }
+}
+
 impl Channels {
+    pub(crate) fn ax_transactions(&self) -> AxTransactionSender {
+        AxTransactionSender {
+            banking: self.non_vote_sender.clone(),
+            forward: self.forward_stage_sender.clone(),
+        }
+    }
+
     pub fn new() -> Self {
+        let (forward_stage_sender, forward_stage_receiver) = bounded(50_000);
         let (non_vote_sender, non_vote_receiver) = channel(NON_VOTE_CHANNEL_CAPACITY);
         let (tpu_vote_sender, tpu_vote_receiver) = channel(VOTE_CHANNEL_CAPACITY);
         let (gossip_vote_sender, gossip_vote_receiver) = channel(VOTE_CHANNEL_CAPACITY);
         Self {
+            forward_stage_sender,
+            forward_stage_receiver,
             non_vote_sender,
             non_vote_receiver,
             tpu_vote_sender,
@@ -88,6 +119,19 @@ mod tests {
         super::*, agave_banking_stage_ingress_types::to_banking_packet_batch,
         solana_perf::test_tx::test_tx,
     };
+
+    #[test]
+    fn ax_transactions_reach_local_and_remote_leaders() {
+        let channels = Channels::new();
+        let packet = to_banking_packet_batch(&[test_tx()]);
+        channels.ax_transactions().send(packet.clone()).unwrap();
+        for rx in [
+            &channels.non_vote_receiver,
+            &channels.forward_stage_receiver,
+        ] {
+            assert!(std::sync::Arc::ptr_eq(&packet, &rx.try_recv().unwrap()));
+        }
+    }
 
     #[test]
     fn test_send_evicts_oldest_batch_when_full() {

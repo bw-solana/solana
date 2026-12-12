@@ -116,6 +116,7 @@ pub struct Tvu {
     drop_bank_service: DropBankService,
     bls_sigverifier: JoinHandle<()>,
     votor: Votor,
+    ax_service: Option<JoinHandle<()>>,
     commitment_service: AggregateCommitmentService,
     votor_transport_endpoint: QuicDatagramEndpoint,
     // `None` when running on an ambient runtime.
@@ -144,6 +145,7 @@ pub struct TvuConfig {
     pub repair_xdp_sender: Option<PinnedXdpSender>,
     pub(crate) replay_arena: Option<Arena>,
     pub(crate) ax_key_directory: Option<PathBuf>,
+    pub(crate) ax_transactions: Option<crate::banking_channels::AxTransactionSender>,
 }
 
 impl Default for TvuConfig {
@@ -161,6 +163,7 @@ impl Default for TvuConfig {
             repair_xdp_sender: None,
             replay_arena: None,
             ax_key_directory: None,
+            ax_transactions: None,
         }
     }
 }
@@ -332,6 +335,7 @@ impl Tvu {
             );
         }
         let root_bank = sharable_banks.root();
+        let mut ax_service = None;
         let ax = match root_bank.get_account(&commitment_config_address()) {
             Some(account) if *account.owner() == COMMITMENT_REGISTRY_OWNER => {
                 if !commitment_enabled(account.owner(), account.data()) {
@@ -347,15 +351,38 @@ impl Tvu {
                 let local_vote_account = (!authorized_voter_keypairs.read().unwrap().is_empty())
                     .then_some(*vote_account);
                 let ax = AxVotor::new(
-                    directory,
+                    directory.clone(),
+                    blockstore.clone(),
+                    leader_schedule_cache.clone(),
                     local_vote_account,
                     tvu_config.shred_version,
                     votor_egress.clone(),
                 )
                 .map_err(|error| format!("Ax configuration: {error}"))?;
+                if let Some(voter) = local_vote_account {
+                    crate::ax_service::restore_local_public(&root_bank, &directory, voter)
+                        .map_err(|e| format!("Ax local key recovery: {e}"))?;
+                }
                 ax.validate_local(&root_bank)
                     .map_err(|error| format!("Ax signing state: {error}"))?;
-                Some(Arc::new(ax))
+                let ax = Arc::new(ax);
+                ax_service = Some(
+                    crate::ax_service::AxService {
+                        directory,
+                        voter: local_vote_account,
+                        ax: ax.clone(),
+                        blockstore: blockstore.clone(),
+                        banks: sharable_banks.clone(),
+                        cluster: cluster_info.clone(),
+                        transactions: tvu_config
+                            .ax_transactions
+                            .ok_or("missing Ax transaction channel")?,
+                        exit: exit.clone(),
+                    }
+                    .start()
+                    .map_err(|e| format!("Ax service: {e}"))?,
+                );
+                Some(ax)
             }
             _ => None,
         };
@@ -606,6 +633,7 @@ impl Tvu {
         );
 
         Ok(Tvu {
+            ax_service,
             fetch_stage,
             shred_sigverify,
             retransmit_stage,
@@ -627,6 +655,9 @@ impl Tvu {
     pub fn join(mut self) -> thread::Result<()> {
         // Must ensure votor_transport_endpoint is notified before joining bls_voting_service.
         self.votor_transport_endpoint.stop();
+        if let Some(service) = self.ax_service {
+            service.join()?;
+        }
         self.retransmit_stage.join()?;
         self.window_service.join()?;
         self.fetch_stage.join()?;

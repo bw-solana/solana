@@ -52,9 +52,7 @@ use {
     solana_clock::{Slot, UnixTimestamp},
     solana_entry::{
         block_commitment::{
-            BlockBodyHasher, COMMITMENT_REGISTRY_OWNER, commitment_config_address,
-            commitment_enabled, commitment_key_address, parse_registered_key, split_commitment,
-            verify_commitment,
+            COMMITMENT_REGISTRY_OWNER, commitment_config_address, commitment_enabled,
         },
         block_component::{
             BlockComponent, ParsedBlockComponent, VersionedBlockFooter, VersionedBlockHeader,
@@ -110,6 +108,7 @@ use {
     wincode::config::DefaultConfig,
 };
 
+pub mod ax;
 pub mod blockstore_purge;
 pub mod cleanup_service;
 pub mod column;
@@ -242,6 +241,7 @@ pub struct UpdateParentSignal {
 //     completed_ranges[i].end - 1
 // has DATA_COMPLETE_SHRED flag.
 type CompletedRanges = Vec<Range<u32>>;
+type ReplayComponents = (Vec<ParsedBlockComponent>, CompletedRanges, bool);
 
 #[derive(Default)]
 pub struct SignatureInfosForAddress {
@@ -355,6 +355,9 @@ pub struct Blockstore {
     erasure_meta_cf: LedgerColumn<cf::ErasureMeta>,
     merkle_root_meta_cf: LedgerColumn<cf::MerkleRootMeta>,
     double_merkle_meta_cf: LedgerColumn<cf::DoubleMerkleMeta>,
+    ax_commitment_cf: LedgerColumn<cf::AxCommitment>,
+    ax_repairs: Mutex<ax::PendingRepairs>,
+    ax_tables: RwLock<HashMap<(u64, Hash), Arc<agave_votor_messages::ax::AxEpochPublicKeys>>>,
     orphans_cf: LedgerColumn<cf::Orphans>,
     duplicate_slots_cf: LedgerColumn<cf::DuplicateSlots>,
 
@@ -754,6 +757,7 @@ impl Blockstore {
         let erasure_meta_cf = db.column();
         let merkle_root_meta_cf = db.column();
         let double_merkle_meta_cf = db.column();
+        let ax_commitment_cf = db.column();
         let orphans_cf = db.column();
         let duplicate_slots_cf = db.column();
 
@@ -801,6 +805,9 @@ impl Blockstore {
             index_cf,
             merkle_root_meta_cf,
             double_merkle_meta_cf,
+            ax_commitment_cf,
+            ax_repairs: Mutex::default(),
+            ax_tables: RwLock::default(),
             meta_cf,
             optimistic_slots_cf,
             perf_samples_cf,
@@ -5060,23 +5067,22 @@ impl Blockstore {
         Ok((components, completed_ranges, slot_meta.is_full()))
     }
 
+    /// Returns None only for complete shreds awaiting a detached Ax commitment.
     pub(crate) fn get_slot_component_views_for_replay(
         &self,
         bank: &Bank,
         start_index: u64,
         allow_dead_slots: bool,
-    ) -> Result<(Vec<ParsedBlockComponent>, Vec<Range<u32>>, bool)> {
+    ) -> Result<Option<ReplayComponents>> {
         let slot = bank.slot();
         let config = (slot != 0)
             .then(|| bank.get_account(&commitment_config_address()))
             .flatten()
             .filter(|account| *account.owner() == COMMITMENT_REGISTRY_OWNER);
         let Some(config) = config else {
-            return self.get_slot_component_views_with_shred_info(
-                slot,
-                start_index,
-                allow_dead_slots,
-            );
+            return self
+                .get_slot_component_views_with_shred_info(slot, start_index, allow_dead_slots)
+                .map(Some);
         };
         if !commitment_enabled(config.owner(), config.data()) {
             return Err(BlockstoreError::InvalidBlockCommitment(
@@ -5088,51 +5094,18 @@ impl Blockstore {
         let Some((completed_ranges, slot_meta, _)) =
             self.get_slot_data_with_shred_info_common(slot, start_index, allow_dead_slots)?
         else {
-            return Ok((vec![], vec![], false));
+            return Ok(Some((vec![], vec![], false)));
         };
-
-        let leader = bank.leader_id();
-        let public_key = bank
-            .get_account(&commitment_key_address(leader))
-            .and_then(|account| parse_registered_key(account.owner(), account.data()))
-            .ok_or(BlockstoreError::InvalidBlockCommitment(
-                slot,
-                "leader key is missing or malformed",
-            ))?;
 
         let slot_full = slot_meta.is_full();
-        // A full block commits to every component, even if replay began at an UpdateParent
-        // marker or already executed an earlier batch.
-        let all_ranges;
-        let ranges_to_read = if slot_full && start_index != 0 {
-            all_ranges = Self::get_completed_data_ranges(
-                0,
-                &slot_meta.completed_data_indexes,
-                slot_meta.consumed as u32,
-            );
-            &all_ranges
-        } else {
-            &completed_ranges
-        };
-        let mut ranges = ranges_to_read.iter();
-        let mut body_hasher = BlockBodyHasher::default();
-        let decode_component = |payload| {
-            let range = ranges.next().expect("one payload per completed range");
-            let is_terminal = slot_full && ranges.as_slice().is_empty();
-            let payload = Bytes::from(payload);
-            if BlockComponent::infer_is_empty_entry_batch(&payload) {
+        if slot_full && !self.ax_block_ready(bank)? {
+            // Ax leader votes and shreds arrive on different sockets. Leave
+            // progress unchanged until the commitment wakes replay.
+            return Ok(None);
+        }
+        let decode_component = |body: Vec<u8>| {
+            if BlockComponent::infer_is_empty_entry_batch(&body) {
                 return Err(BlockstoreError::BlockAborted(slot));
-            }
-            let (body, signature) = if is_terminal {
-                let (body, signature) = split_commitment(&payload).ok_or(
-                    BlockstoreError::InvalidBlockCommitment(slot, "missing or malformed trailer"),
-                )?;
-                (payload.slice(..body.len()), Some(signature))
-            } else {
-                (payload.clone(), None)
-            };
-            if slot_full {
-                body_hasher.update_component(&body);
             }
             let component = block_component_parser::parse_exact(body).map_err(|error| {
                 BlockstoreError::InvalidShredData(format!(
@@ -5154,32 +5127,16 @@ impl Blockstore {
                     "legacy BLS certificates are disabled",
                 ));
             }
-            if let Some(signature) = signature {
-                let is_alpentick = matches!(&component, ParsedBlockComponent::EntryBatch(entries)
-                    if matches!(entries.as_slice(), [tick] if tick.is_tick() && tick.num_hashes == 1));
-                if !is_alpentick {
-                    return Err(BlockstoreError::InvalidBlockCommitment(
-                        slot,
-                        "trailer must follow the Alpentick",
-                    ));
-                }
-                if !verify_commitment(&public_key, slot, leader, &body_hasher.digest(), signature) {
-                    return Err(BlockstoreError::InvalidBlockCommitment(
-                        slot,
-                        "signature verification failed",
-                    ));
-                }
-            }
-
-            Ok((u64::from(range.start) >= start_index)
-                .then_some(component)
-                .into_iter()
-                .collect())
+            Ok(vec![component])
         };
-        let components =
-            self.get_slot_data_in_block(slot, ranges_to_read, Some(&slot_meta), decode_component)?;
+        let components = self.get_slot_data_in_block(
+            slot,
+            &completed_ranges,
+            Some(&slot_meta),
+            decode_component,
+        )?;
         debug_assert_eq!(completed_ranges.len(), components.len());
-        Ok((components, completed_ranges, slot_full))
+        Ok(Some((components, completed_ranges, slot_full)))
     }
 
     /// Gets accounts used in transactions in the slot range [starting_slot, ending_slot].

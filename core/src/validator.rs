@@ -610,8 +610,6 @@ pub struct ValidatorTpuConfig {
     pub tpu_fwd_quic_server_config: SwQosQuicStreamerConfig,
     /// Number of threads to use for signature verification
     pub sigverify_threads: NonZeroUsize,
-    pub block_commitment_keypair:
-        Option<Arc<solana_entry::block_commitment::BlockCommitmentKeypair>>,
     pub ax_key_directory: Option<PathBuf>,
 }
 
@@ -649,7 +647,6 @@ impl ValidatorTpuConfig {
             tpu_quic_server_config,
             tpu_fwd_quic_server_config,
             sigverify_threads,
-            block_commitment_keypair: None,
             ax_key_directory: None,
         }
     }
@@ -762,7 +759,6 @@ impl Validator {
             tpu_quic_server_config,
             tpu_fwd_quic_server_config,
             sigverify_threads: tpu_sigverify_threads,
-            block_commitment_keypair,
             ax_key_directory,
         } = tpu_config;
 
@@ -1632,6 +1628,7 @@ impl Validator {
                 repair_xdp_sender,
                 replay_arena,
                 ax_key_directory,
+                ax_transactions: Some(banking_channels.ax_transactions()),
             },
             &max_slots,
             block_metadata_notifier,
@@ -1724,7 +1721,6 @@ impl Validator {
             }),
             cancel,
             votor_event_sender.clone(),
-            block_commitment_keypair,
         );
 
         datapoint_info!(

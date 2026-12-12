@@ -70,6 +70,8 @@ pub(crate) struct ConsensusPool {
     // Vote pools to do bean counting for votes.
     vote_pools: VotePools,
     ax_pool: AxPool,
+    // None records a slot for which we already reported conflicting leader votes.
+    ax_leader_blocks: BTreeMap<Slot, Option<Block>>,
     /// Completed certificates
     completed_certificates: BTreeMap<CertificateType, Arc<Certificate>>,
     /// Set of certs that the pool has generated itself.  Used to inform the bls sigverifier so it
@@ -109,6 +111,7 @@ impl ConsensusPool {
             cluster_info,
             vote_pools: VotePools::new(root.slot()),
             ax_pool: AxPool::default(),
+            ax_leader_blocks: BTreeMap::new(),
             completed_certificates: BTreeMap::new(),
             highest_finalized_slot_cert: None,
             parent_ready_tracker,
@@ -335,6 +338,20 @@ impl ConsensusPool {
         });
         self.stats.incr_ingested_vote(vote);
         Ok(new_cert)
+    }
+
+    /// Called only for authenticated Notar votes from the scheduled leader.
+    /// Check before primary-vote deduplication discards a second commitment.
+    pub(crate) fn observe_ax_leader(&mut self, block: Block) -> bool {
+        let first = self
+            .ax_leader_blocks
+            .entry(block.slot)
+            .or_insert(Some(block));
+        if first.is_some_and(|previous| previous != block) {
+            *first = None;
+            return true;
+        }
+        false
     }
 
     pub(crate) fn add_ax_message(
@@ -609,6 +626,7 @@ impl ConsensusPool {
         self.generated_cert_types.prune(root_slot);
         self.vote_pools.purge(root_slot);
         self.ax_pool.prune(root_slot);
+        self.ax_leader_blocks = self.ax_leader_blocks.split_off(&root_slot);
         self.slot_stake_counters_map = self.slot_stake_counters_map.split_off(&root_slot);
         self.parent_ready_tracker.set_root(root_slot);
         self.pending_safe_to_notar
@@ -962,6 +980,21 @@ mod tests {
             parent_slot,
             first_alpenglow_slot
         ));
+    }
+
+    #[test]
+    fn ax_leader_equivocation_only_reported_once() {
+        let mut ctx = TestContext::new();
+        let block = Block::new_unique(7);
+        assert!(!ctx.pool.observe_ax_leader(block));
+        assert!(!ctx.pool.observe_ax_leader(block));
+        assert!(!ctx.pool.observe_ax_leader(Block::new_unique(8)));
+        assert!(ctx.pool.observe_ax_leader(Block::new_unique(7)));
+        assert!(!ctx.pool.observe_ax_leader(block));
+        assert!(!ctx.pool.observe_ax_leader(Block::new_unique(7)));
+        ctx.pool.maybe_prune(8);
+        assert!(!ctx.pool.ax_leader_blocks.contains_key(&7));
+        assert!(ctx.pool.ax_leader_blocks.contains_key(&8));
     }
 
     #[test]

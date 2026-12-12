@@ -70,6 +70,9 @@ pub enum VotorEvent {
     /// Timeout to inspect whether the remaining leader window should be skipped.
     Timeout(Slot),
 
+    /// The scheduled leader signed two distinct Ax commitments for one slot.
+    LeaderEquivocated(Slot),
+
     /// The given block has reached the safe to notar status
     SafeToNotar(Block),
 
@@ -100,6 +103,7 @@ impl VotorEvent {
         match self {
             VotorEvent::Block(completed_block) => completed_block.slot <= root,
             VotorEvent::Timeout(s)
+            | VotorEvent::LeaderEquivocated(s)
             | VotorEvent::SafeToSkip(s)
             | VotorEvent::TimeoutCrashedLeader(s)
             | VotorEvent::FirstShred(s)
