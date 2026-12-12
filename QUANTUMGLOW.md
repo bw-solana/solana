@@ -16,6 +16,8 @@ cargo build --release --locked --config 'profile.release.lto=false' \
 
 ## Reproduce the three-validator run
 
+The [five-epoch results](scripts/quantumglow-epochs/RESULTS.md) include the registration slots, timing distributions and offline ledger replay instructions.
+
 The harness uses Python 3 and the binaries above. It creates three equal stakes, bootstraps only the epoch 0 roots and shares only the genesis archive. Each validator starts with its own Ax directory. The script runs until all three RPCs report a finalized slot of at least 50,000, then shuts down its own processes. Allow about three hours and use a fresh output directory with space for three ledgers. The harness sends root registrations only. It does not add a user transaction workload.
 
 ```bash
