@@ -30,7 +30,7 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def prepare(directory, binaries, genesis, slots):
+def prepare(directory, binaries, genesis, slots, extra_accounts=None):
     keygen = binaries / "solana-keygen"
     signer = binaries / "agave-typed-signer"
 
@@ -75,6 +75,8 @@ def prepare(directory, binaries, genesis, slots):
     for node, account in accounts.items():
         args.extend(["--bootstrap-validator-bls-pubkey", account["bls"],
                      "--primordial-accounts-file", f"{node}/accounts.yaml"])
+    if extra_accounts is not None:
+        args.extend(["--primordial-accounts-file", str(extra_accounts)])
     with (directory / "genesis.log").open("x") as log:
         subprocess.run(args, cwd=directory, stdout=log, stderr=subprocess.STDOUT, check=True)
 

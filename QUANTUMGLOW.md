@@ -14,6 +14,21 @@ cargo build --release --locked --config 'profile.release.lto=false' \
   --bin agave-validator --bin agave-typed-signer --bin solana-keygen --bin solana-genesis
 ```
 
+## Measure two-validator transfer throughput
+
+The [two-validator saturation results](scripts/quantumglow-epochs/TPS-RESULTS.md) compare ML-DSA-44 and SLH-DSA-SHA2-128s on separate fresh clusters. After the build above, run these commands from the repository root.
+
+```bash
+cargo build --release --locked --config 'profile.release.lto=false' -p agave-validator --example pq-tps
+cargo build --release --locked --config 'profile.release.lto=false' -p solana-streamer --example pq-send
+python3 -B scripts/quantumglow-epochs/tps.py ml /tmp/quantumglow-tps-ml
+python3 -B scripts/quantumglow-epochs/tps.py slh /tmp/quantumglow-tps-slh
+```
+
+Run the tests sequentially. Each command requires a new directory and creates disposable private keys, pre-signed v2 transfers, two local ledgers and a `result.json` report. The script signs the entire batch before starting either validator so that signing speed stays out of the validator measurement. SLH-DSA signing can take several minutes. Follow progress in `sign.log` in the run directory.
+
+The harness uses staked QUIC connections on loopback with the test identities, waits for the recent blockhash to expire on both finalized chains, checks the results over RPC and stops both processes. To regenerate a report from a completed run, replace `ml` or `slh` with `report` and keep the same directory.
+
 ## Reproduce the five-validator comparison
 
 The [measured results](scripts/quantumglow-epochs/WINDOW-RESULTS.md) cover key material, gossip bursts, rotation, fallback proofs and offline replay.

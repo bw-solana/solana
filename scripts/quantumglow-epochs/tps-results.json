@@ -1,0 +1,148 @@
+{
+  "ml": {
+    "scheme": "ml",
+    "ramp": [
+      [
+        7000,
+        3
+      ],
+      [
+        30000,
+        8
+      ],
+      [
+        40000,
+        4
+      ]
+    ],
+    "wire_bytes": 3898,
+    "submitted": 421000,
+    "transport_failures": 0,
+    "transport_partial": 0,
+    "successful": 415757,
+    "execution_errors": 0,
+    "unlanded": 5243,
+    "submitted_per_second": [
+      7000,
+      7000,
+      7000,
+      30000,
+      30000,
+      30000,
+      30000,
+      30000,
+      30000,
+      30000,
+      30000,
+      40000,
+      40000,
+      40000,
+      40000
+    ],
+    "finalized_per_second": [
+      6650,
+      6678,
+      6622,
+      23102,
+      20062,
+      28468,
+      14454,
+      28901,
+      24405,
+      23345,
+      14607,
+      5274,
+      25484,
+      15892,
+      29498
+    ],
+    "finalized_after_offering": 142315,
+    "elapsed_with_drain_s": 26.6467,
+    "overall_tps_with_drain": 15602.6,
+    "busy_seconds": 12,
+    "busy_successful": 253492,
+    "busy_tps": 21124.3,
+    "busy_blocks": 52,
+    "busy_skipped_between_blocks": 3,
+    "estimated_max_per_block": 5303,
+    "busy_full_blocks": 15,
+    "busy_fill_percent": 91.93,
+    "best_5s_tps": 23914.6,
+    "best_1s_tps": 29498,
+    "max_transfers_per_block": 5303,
+    "agreed_blocks": 155
+  },
+  "slh": {
+    "scheme": "slh",
+    "ramp": [
+      [
+        3500,
+        3
+      ],
+      [
+        15000,
+        8
+      ],
+      [
+        20000,
+        4
+      ]
+    ],
+    "wire_bytes": 8054,
+    "submitted": 210500,
+    "transport_failures": 0,
+    "transport_partial": 0,
+    "successful": 210500,
+    "execution_errors": 0,
+    "unlanded": 0,
+    "submitted_per_second": [
+      3500,
+      3500,
+      3500,
+      15000,
+      15000,
+      15000,
+      15000,
+      15000,
+      15000,
+      15000,
+      15000,
+      20000,
+      20000,
+      20000,
+      20000
+    ],
+    "finalized_per_second": [
+      3059,
+      3339,
+      4014,
+      9733,
+      10340,
+      12925,
+      10340,
+      12925,
+      7755,
+      15510,
+      5170,
+      18095,
+      7755,
+      15510,
+      5170
+    ],
+    "finalized_after_offering": 68860,
+    "elapsed_with_drain_s": 20.622,
+    "overall_tps_with_drain": 10207.5,
+    "busy_seconds": 12,
+    "busy_successful": 131228,
+    "busy_tps": 10935.7,
+    "busy_blocks": 52,
+    "busy_skipped_between_blocks": 0,
+    "estimated_max_per_block": 2585,
+    "busy_full_blocks": 50,
+    "busy_fill_percent": 97.63,
+    "best_5s_tps": 12408.0,
+    "best_1s_tps": 18095,
+    "max_transfers_per_block": 2585,
+    "agreed_blocks": 154
+  }
+}
