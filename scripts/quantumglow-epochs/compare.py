@@ -79,7 +79,11 @@ def summarize(directory, rolling):
                                              rolling, len(nodes))
         frames.extend(batches)
     stats = list(per_node.values())
+    after_startup = datetime.fromisoformat(result["started"]).timestamp() + 60
+    later = [batch for batch in frames if batch[0] >= after_startup]
     return dict(settings=settings, per_node=per_node, timing=result["timing"]["overall"],
+                skipped=sum(len(c["skipped"]) for c in result["checkpoints"]),
+                cluster_busiest_second_after_first_minute_bytes=peak_second(later) if later else None,
                 peak_cache_bytes_per_node=max(s["peak_cache_bytes"] for s in stats),
                 gossip_bytes=sum(s["gossip_bytes"] for s in stats),
                 gossip_packets=sum(s["gossip_packets"] for s in stats),
@@ -93,6 +97,9 @@ def compare(baseline, rolling):
     check(previous["settings"] == current["settings"], "Different validator or epoch settings")
     measures = ("peak_cache_bytes_per_node", "gossip_bytes", "gossip_packets",
                 "cluster_busiest_second_bytes")
+    later = "cluster_busiest_second_after_first_minute_bytes"
+    if previous[later] and current[later]:
+        measures += (later,)
     reduction = {key: round(100 * (1 - current[key] / previous[key]), 4) for key in measures}
     return dict(baseline=previous, rolling=current, reduction_percent=reduction)
 

@@ -16,6 +16,8 @@ cargo build --release --locked --config 'profile.release.lto=false' \
 
 ## Reproduce the five-validator comparison
 
+The [measured results](scripts/quantumglow-epochs/WINDOW-RESULTS.md) cover key material, gossip bursts, rotation, fallback proofs and offline replay.
+
 Use Python 3 and a fresh output directory for each cluster. A full run takes about three hours on localhost. It creates five equal stakes, 10,000 slots per epoch without warmup and a 200 ms target from genesis (64 ticks of 3,125 microseconds). Each validator gets its own Ax directory and shares only the genesis archive. The harness sends root registrations and no application traffic. It shuts down its own processes after all RPCs have finalized at least slot 50,000.
 
 Run the rolling implementation from the patched checkout after the build above.

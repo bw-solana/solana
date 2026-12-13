@@ -1,0 +1,287 @@
+{
+  "baseline": {
+    "settings": {
+      "validators": 5,
+      "active_lamports_each": 497717120,
+      "target_slot_ms": 200,
+      "slots_per_epoch": 10000,
+      "epochs": 5
+    },
+    "per_node": {
+      "a": {
+        "peak_cache_bytes": 46800960,
+        "peak_slot_rows": 150000,
+        "peak_by_epoch_bytes": [
+          31200640,
+          46800960,
+          46800960,
+          46800960,
+          46800960
+        ],
+        "gossip_bytes": 87118082,
+        "gossip_packets": 75421,
+        "busiest_second_bytes": 13326876,
+        "broadcast_proof_bytes": 0
+      },
+      "b": {
+        "peak_cache_bytes": 46800960,
+        "peak_slot_rows": 150000,
+        "peak_by_epoch_bytes": [
+          31200640,
+          46800960,
+          46800960,
+          46800960,
+          46800960
+        ],
+        "gossip_bytes": 89240842,
+        "gossip_packets": 76721,
+        "busiest_second_bytes": 12171670,
+        "broadcast_proof_bytes": 0
+      },
+      "c": {
+        "peak_cache_bytes": 46800960,
+        "peak_slot_rows": 150000,
+        "peak_by_epoch_bytes": [
+          31200640,
+          46800960,
+          46800960,
+          46800960,
+          46800960
+        ],
+        "gossip_bytes": 88903030,
+        "gossip_packets": 76671,
+        "busiest_second_bytes": 12492348,
+        "broadcast_proof_bytes": 0
+      },
+      "d": {
+        "peak_cache_bytes": 46800960,
+        "peak_slot_rows": 150000,
+        "peak_by_epoch_bytes": [
+          31200640,
+          46800960,
+          46800960,
+          46800960,
+          46800960
+        ],
+        "gossip_bytes": 88667242,
+        "gossip_packets": 76269,
+        "busiest_second_bytes": 13187634,
+        "broadcast_proof_bytes": 0
+      },
+      "e": {
+        "peak_cache_bytes": 46800960,
+        "peak_slot_rows": 150000,
+        "peak_by_epoch_bytes": [
+          31200640,
+          46800960,
+          46800960,
+          46800960,
+          46800960
+        ],
+        "gossip_bytes": 89341876,
+        "gossip_packets": 77142,
+        "busiest_second_bytes": 12171670,
+        "broadcast_proof_bytes": 0
+      }
+    },
+    "timing": {
+      "shared_finalizations": 49981,
+      "matching_bank_hashes": 49981,
+      "leader_commitments": 49981,
+      "peer_verifications": 199924,
+      "slot_start_spacing": {
+        "samples": 49974,
+        "mean_ms": 187.787,
+        "p50_ms": 199.992,
+        "p95_ms": 208.896,
+        "p99_ms": 213.867,
+        "max_ms": 763.281
+      },
+      "within_window_spacing": {
+        "samples": 37481,
+        "mean_ms": 181.469,
+        "p50_ms": 199.943,
+        "p95_ms": 201.35,
+        "p99_ms": 203.512,
+        "max_ms": 344.388
+      },
+      "between_window_spacing": {
+        "samples": 12493,
+        "mean_ms": 206.741,
+        "p50_ms": 203.565,
+        "p95_ms": 212.621,
+        "p99_ms": 269.143,
+        "max_ms": 763.281
+      },
+      "start_to_all_finalized": {
+        "samples": 49981,
+        "mean_ms": 199.983,
+        "p50_ms": 209.18,
+        "p95_ms": 217.552,
+        "p99_ms": 302.538,
+        "max_ms": 1326.847
+      },
+      "leader_block_to_all_finalized": {
+        "samples": 49981,
+        "mean_ms": 13.736,
+        "p50_ms": 10.445,
+        "p95_ms": 18.067,
+        "p99_ms": 108.2,
+        "max_ms": 982.483
+      }
+    },
+    "skipped": 18,
+    "cluster_busiest_second_after_first_minute_bytes": 60439116,
+    "peak_cache_bytes_per_node": 46800960,
+    "gossip_bytes": 443271072,
+    "gossip_packets": 382224,
+    "cluster_busiest_second_bytes": 60439116,
+    "broadcast_proof_bytes": 0
+  },
+  "rolling": {
+    "settings": {
+      "validators": 5,
+      "active_lamports_each": 497717120,
+      "target_slot_ms": 200,
+      "slots_per_epoch": 10000,
+      "epochs": 5
+    },
+    "per_node": {
+      "a": {
+        "peak_cache_bytes": 540160,
+        "peak_slot_rows": 5000,
+        "peak_by_epoch_bytes": [
+          540160,
+          540160,
+          540160,
+          540160,
+          540160
+        ],
+        "gossip_bytes": 32524412,
+        "gossip_packets": 38794,
+        "busiest_second_bytes": 299136,
+        "broadcast_proof_bytes": 4608
+      },
+      "b": {
+        "peak_cache_bytes": 540160,
+        "peak_slot_rows": 5000,
+        "peak_by_epoch_bytes": [
+          540160,
+          540160,
+          540160,
+          540160,
+          540160
+        ],
+        "gossip_bytes": 32500782,
+        "gossip_packets": 38655,
+        "busiest_second_bytes": 297096,
+        "broadcast_proof_bytes": 4608
+      },
+      "c": {
+        "peak_cache_bytes": 540160,
+        "peak_slot_rows": 5000,
+        "peak_by_epoch_bytes": [
+          540160,
+          540160,
+          540160,
+          540160,
+          540160
+        ],
+        "gossip_bytes": 32501972,
+        "gossip_packets": 38662,
+        "busiest_second_bytes": 148548,
+        "broadcast_proof_bytes": 4608
+      },
+      "d": {
+        "peak_cache_bytes": 540160,
+        "peak_slot_rows": 5000,
+        "peak_by_epoch_bytes": [
+          540160,
+          540160,
+          540160,
+          540160,
+          540160
+        ],
+        "gossip_bytes": 32511492,
+        "gossip_packets": 38718,
+        "busiest_second_bytes": 297096,
+        "broadcast_proof_bytes": 4608
+      },
+      "e": {
+        "peak_cache_bytes": 540160,
+        "peak_slot_rows": 5000,
+        "peak_by_epoch_bytes": [
+          540160,
+          540160,
+          540160,
+          540160,
+          540160
+        ],
+        "gossip_bytes": 32522202,
+        "gossip_packets": 38781,
+        "busiest_second_bytes": 295736,
+        "broadcast_proof_bytes": 4608
+      }
+    },
+    "timing": {
+      "shared_finalizations": 49981,
+      "matching_bank_hashes": 49981,
+      "leader_commitments": 49981,
+      "peer_verifications": 199924,
+      "slot_start_spacing": {
+        "samples": 49974,
+        "mean_ms": 187.78,
+        "p50_ms": 199.992,
+        "p95_ms": 209.015,
+        "p99_ms": 213.946,
+        "max_ms": 1352.668
+      },
+      "within_window_spacing": {
+        "samples": 37481,
+        "mean_ms": 181.46,
+        "p50_ms": 199.94,
+        "p95_ms": 201.392,
+        "p99_ms": 203.521,
+        "max_ms": 347.657
+      },
+      "between_window_spacing": {
+        "samples": 12493,
+        "mean_ms": 206.739,
+        "p50_ms": 203.594,
+        "p95_ms": 212.766,
+        "p99_ms": 269.962,
+        "max_ms": 1352.668
+      },
+      "start_to_all_finalized": {
+        "samples": 49981,
+        "mean_ms": 199.983,
+        "p50_ms": 209.168,
+        "p95_ms": 217.442,
+        "p99_ms": 299.012,
+        "max_ms": 1882.203
+      },
+      "leader_block_to_all_finalized": {
+        "samples": 49981,
+        "mean_ms": 13.707,
+        "p50_ms": 10.407,
+        "p95_ms": 17.893,
+        "p99_ms": 106.275,
+        "max_ms": 1533.785
+      }
+    },
+    "skipped": 18,
+    "cluster_busiest_second_after_first_minute_bytes": 52750,
+    "peak_cache_bytes_per_node": 540160,
+    "gossip_bytes": 162560860,
+    "gossip_packets": 193610,
+    "cluster_busiest_second_bytes": 1037116,
+    "broadcast_proof_bytes": 23040
+  },
+  "reduction_percent": {
+    "peak_cache_bytes_per_node": 98.8458,
+    "gossip_bytes": 63.327,
+    "gossip_packets": 49.3465,
+    "cluster_busiest_second_bytes": 98.284,
+    "cluster_busiest_second_after_first_minute_bytes": 99.9127
+  }
+}
